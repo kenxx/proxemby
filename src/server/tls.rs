@@ -80,8 +80,10 @@ pub async fn serve_tls(
     challenge: Option<Arc<ServerConfig>>,
     signal: ShutdownSignal,
 ) -> std::io::Result<()> {
+    let port = listener.local_addr()?.port();
     while let Some((stream, remote)) = accept(&listener, &signal).await? {
-        let conn = prepare_stream(&stream, remote, true);
+        let mut conn = prepare_stream(&stream, remote, true);
+        conn.local_port = Some(port);
         let server = server.clone();
         let config = config.clone();
         let challenge = challenge.clone();

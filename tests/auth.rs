@@ -235,3 +235,90 @@ async fn signs_resource_urls() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn multi_port_routes_keep_sessions_and_resource_signatures_separate() {
+    use proxemby::config::{Config, TlsServer};
+    let resource = spawn_upstream(handler(|_| async { text("media") })).await;
+    let mut upstreams = Vec::new();
+    for token in ["token-a", "token-b"] {
+        let resource = resource.clone();
+        upstreams.push(spawn_upstream(handler(move |req| {
+            let resource = resource.clone();
+            async move {
+                match req.uri().path() {
+                    "/emby/Users/AuthenticateByName" => common::json(format!(
+                        r#"{{"User":{{"Name":"Ken","Id":"user-id"}},"AccessToken":"{token}","ServerId":"server"}}"#
+                    )),
+                    "/emby/Items/1/PlaybackInfo" => common::json(format!(
+                        r#"{{"MediaSources":[{{"Path":"{resource}/movie.mp4"}}]}}"#
+                    )),
+                    _ => text("ok"),
+                }
+            }
+        })).await);
+    }
+    let mut cfg = Config::with_routes(vec![
+        route(&upstreams[0], "https://proxemby:1000"),
+        route(&upstreams[1], "https://proxemby:2000"),
+    ]);
+    cfg.tls_enable = true;
+    cfg.tls_servers = [1000, 2000]
+        .into_iter()
+        .map(|port| TlsServer {
+            addr: format!(":{port}"),
+            cert_file: String::new(),
+            key_file: String::new(),
+        })
+        .collect();
+    cfg.allowed_users = vec!["Ken".into()];
+    // With HTTP independently enabled, the public authority selects the
+    // same per-port route identities as the HTTPS listeners.
+    let proxy = spawn_proxy(&cfg, proxemby::logging::Logger::discard()).await;
+    for (host, token) in [("proxemby:1000", "token-a"), ("proxemby:2000", "token-b")] {
+        let login = send(
+            proxy,
+            "POST",
+            host,
+            "/emby/Users/AuthenticateByName",
+            &[("content-type", "application/json")],
+            r#"{"Username":"Ken","Pw":"x"}"#,
+        )
+        .await;
+        assert_eq!(login.status, StatusCode::OK);
+        assert!(login.body.contains(token));
+    }
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby:2000",
+            "/emby/Users/user-id/Items",
+            &[("x-emby-token", "token-a")]
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut paths = Vec::new();
+    for (host, token) in [("proxemby:1000", "token-a"), ("proxemby:2000", "token-b")] {
+        let resp = get(
+            proxy,
+            host,
+            "/emby/Items/1/PlaybackInfo",
+            &[("x-emby-token", token)],
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+        let url = json["MediaSources"][0]["Path"].as_str().unwrap();
+        let path = url.strip_prefix(&format!("https://{host}")).unwrap();
+        assert_eq!(get(proxy, host, path, &[]).await.body, "media");
+        paths.push(path.to_owned());
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(
+        get(proxy, "proxemby:2000", &paths[0], &[]).await.status,
+        StatusCode::FORBIDDEN
+    );
+}

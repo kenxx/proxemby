@@ -24,14 +24,73 @@ pub struct Route {
     pub acme_domain: String,
 }
 
+/// Independent HTTPS listener; an empty certificate pair inherits [tls].
+#[derive(Clone, Debug, Deserialize)]
+pub struct TlsServer {
+    pub addr: String,
+    #[serde(default)]
+    pub cert_file: String,
+    #[serde(default)]
+    pub key_file: String,
+}
+
+impl TlsServer {
+    pub fn port(&self) -> Option<u16> {
+        self.addr
+            .rsplit_once(':')?
+            .1
+            .parse()
+            .ok()
+            .filter(|port| *port != 0)
+    }
+}
+
+impl Route {
+    /// The effective public port, including the scheme default.
+    pub fn public_port(&self) -> Option<u16> {
+        let authority: http::uri::Authority = self.public_url.host.parse().ok()?;
+        let suffix = authority.as_str().strip_prefix(authority.host())?;
+        if suffix.is_empty() {
+            Some(if self.public_url.scheme == "https" {
+                443
+            } else {
+                80
+            })
+        } else {
+            suffix
+                .strip_prefix(':')?
+                .parse()
+                .ok()
+                .filter(|port| *port != 0)
+        }
+    }
+
+    /// Retain existing session/statistics identifiers in legacy Host mode.
+    pub fn key(&self, multi: bool) -> String {
+        let host = self.public_url.hostname().to_ascii_lowercase();
+        if multi {
+            let port = self.public_port().unwrap_or(0);
+            if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        } else {
+            host
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub routes: Vec<Route>,
+    pub http_enable: bool,
     pub http_addr: String,
     pub tls_enable: bool,
     pub tls_addr: String,
     pub tls_cert_file: String,
     pub tls_key_file: String,
+    pub tls_servers: Vec<TlsServer>,
     pub acme_domains: Vec<String>,
     pub acme_email: String,
     pub acme_cache_dir: String,
@@ -54,15 +113,21 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn multi_tls(&self) -> bool {
+        self.tls_enable && !self.tls_servers.is_empty()
+    }
+
     /// A config with one route and defaults for everything else.
     pub fn with_routes(routes: Vec<Route>) -> Config {
         Config {
             routes,
+            http_enable: true,
             http_addr: DEFAULT_HTTP_ADDR.into(),
             tls_enable: false,
             tls_addr: DEFAULT_TLS_ADDR.into(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
+            tls_servers: Vec::new(),
             acme_domains: Vec::new(),
             acme_email: String::new(),
             acme_cache_dir: DEFAULT_ACME_CACHE_DIR.into(),
@@ -125,11 +190,14 @@ struct RouteValues {
 #[derive(Clone, Debug)]
 struct Values {
     routes: Vec<RouteValues>,
+    http_enable: bool,
     http_addr: String,
     tls_enable: bool,
     tls_addr: String,
     tls_cert_file: String,
     tls_key_file: String,
+    tls_servers: Vec<TlsServer>,
+    tls_domains: Option<Vec<String>>,
     acme_email: String,
     acme_cache_dir: String,
     allowed_hosts: Vec<String>,
@@ -151,11 +219,14 @@ struct Values {
 #[derive(Clone, Debug, Default)]
 struct Raw {
     routes: Option<Vec<RouteValues>>,
+    http_enable: Option<bool>,
     http_addr: Option<String>,
     tls_enable: Option<bool>,
     tls_addr: Option<String>,
     tls_cert_file: Option<String>,
     tls_key_file: Option<String>,
+    tls_servers: Option<Vec<TlsServer>>,
+    tls_domains: Option<Vec<String>>,
     acme_email: Option<String>,
     acme_cache_dir: Option<String>,
     allowed_hosts: Option<Vec<String>>,
@@ -179,11 +250,14 @@ impl Default for Values {
     fn default() -> Self {
         Values {
             routes: Vec::new(),
+            http_enable: true,
             http_addr: DEFAULT_HTTP_ADDR.into(),
             tls_enable: false,
             tls_addr: DEFAULT_TLS_ADDR.into(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
+            tls_servers: Vec::new(),
+            tls_domains: None,
             acme_email: String::new(),
             acme_cache_dir: DEFAULT_ACME_CACHE_DIR.into(),
             allowed_hosts: Vec::new(),
@@ -256,6 +330,9 @@ impl Values {
         if let Some(routes) = raw.routes {
             self.routes = routes;
         }
+        if let Some(v) = raw.http_enable {
+            self.http_enable = v;
+        }
         if let Some(v) = raw.http_addr {
             self.http_addr = value_or_default(&v, DEFAULT_HTTP_ADDR);
         }
@@ -270,6 +347,12 @@ impl Values {
         }
         if let Some(v) = raw.tls_key_file {
             self.tls_key_file = v.trim().to_owned();
+        }
+        if let Some(v) = raw.tls_servers {
+            self.tls_servers = v;
+        }
+        if let Some(v) = raw.tls_domains {
+            self.tls_domains = Some(clean_strings(&v));
         }
         if let Some(v) = raw.acme_email {
             self.acme_email = v.trim().to_owned();
@@ -339,11 +422,13 @@ impl Values {
         if let Some(v) = non_empty("PROXEMBY_ROUTE") {
             raw.routes = Some(parse_route_values(&v)?);
         }
+        raw.http_enable = boolean("PROXEMBY_HTTP_ENABLE");
         raw.http_addr = non_empty("PROXEMBY_HTTP_ADDR");
         raw.tls_enable = boolean("PROXEMBY_TLS_ENABLE");
         raw.tls_addr = non_empty("PROXEMBY_TLS_ADDR");
         raw.tls_cert_file = env.get("PROXEMBY_TLS_CERT_FILE").cloned();
         raw.tls_key_file = env.get("PROXEMBY_TLS_KEY_FILE").cloned();
+        raw.tls_domains = env.get("PROXEMBY_TLS_DOMAINS").map(|v| split_csv(v));
         raw.acme_email = non_empty("PROXEMBY_ACME_EMAIL");
         raw.acme_cache_dir = non_empty("PROXEMBY_ACME_CACHE_DIR");
         raw.allowed_hosts = non_empty("PROXEMBY_ALLOWED_HOSTS").map(|v| split_csv(&v));
@@ -374,7 +459,7 @@ impl Values {
         Ok(())
     }
 
-    fn config(self) -> Result<Config, Error> {
+    fn config(mut self) -> Result<Config, Error> {
         if self.playbackinfo_max_bytes <= 0 {
             return Err("playbackinfo max bytes must be a positive integer".into());
         }
@@ -389,21 +474,94 @@ impl Values {
                     .map_err(|e| format!("allowed clients contains invalid value {v:?}: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (routes, acme_domains) = parse_routes(&self.routes)?;
+        if !self.http_enable && !self.tls_enable {
+            return Err("at least one of HTTP or HTTPS must be enabled".into());
+        }
+        let multi = self.tls_enable && !self.tls_servers.is_empty();
+        let (routes, mut acme_domains) = parse_routes(&self.routes, multi)?;
         if self.tls_cert_file.is_empty() != self.tls_key_file.is_empty() {
             return Err("TLS cert_file and key_file must both be set or both be empty".into());
         }
-        if self.tls_enable && self.tls_cert_file.is_empty() && acme_domains.is_empty() {
+        let mut needs_acme = self.tls_enable && self.tls_cert_file.is_empty();
+        if multi {
+            let mut addresses = HashSet::new();
+            let mut ports = HashSet::new();
+            let mut acme_ports = HashSet::new();
+            for server in &mut self.tls_servers {
+                server.addr = server.addr.trim().to_owned();
+                server.cert_file = server.cert_file.trim().to_owned();
+                server.key_file = server.key_file.trim().to_owned();
+                let port = server
+                    .port()
+                    .ok_or_else(|| format!("invalid TLS server address {:?}", server.addr))?;
+                if !addresses.insert(server.addr.clone()) {
+                    return Err(format!("duplicate TLS server address {:?}", server.addr).into());
+                }
+                if server.cert_file.is_empty() != server.key_file.is_empty() {
+                    return Err(format!(
+                        "TLS server {} cert_file and key_file must both be set or both be empty",
+                        server.addr
+                    )
+                    .into());
+                }
+                ports.insert(port);
+                if server.cert_file.is_empty() && self.tls_cert_file.is_empty() {
+                    acme_ports.insert(port);
+                }
+            }
+            for route in &routes {
+                let port = route.public_port().ok_or("invalid route public URL port")?;
+                if route.public_url.scheme == "https" {
+                    if !ports.contains(&port) {
+                        return Err(format!("no TLS server listening on public port {port}").into());
+                    }
+                } else if !self.http_enable {
+                    return Err(
+                        "HTTP public URLs require HTTP to be enabled in multi-listener mode".into(),
+                    );
+                }
+            }
+            for port in &ports {
+                if !routes
+                    .iter()
+                    .any(|r| r.public_url.scheme == "https" && r.public_port() == Some(*port))
+                {
+                    return Err(format!("no HTTPS route for TLS server port {port}").into());
+                }
+            }
+            needs_acme = !acme_ports.is_empty();
+            acme_domains = routes
+                .iter()
+                .filter(|r| {
+                    r.public_url.scheme == "https"
+                        && r.public_port()
+                            .is_some_and(|port| acme_ports.contains(&port))
+                })
+                .map(|r| r.acme_domain.clone())
+                .collect();
+        }
+        if let Some(domains) = self.tls_domains {
+            acme_domains = domains;
+        }
+        let mut seen = HashSet::new();
+        acme_domains = acme_domains
+            .into_iter()
+            .map(|d| d.to_ascii_lowercase())
+            .filter(|d| seen.insert(d.clone()))
+            .collect();
+        if needs_acme && acme_domains.is_empty() {
             return Err("ACME domains are required when TLS is enabled".into());
         }
         let logging = logging::parse_config(&self.log_level, &self.log_format, self.log_time)?;
         Ok(Config {
             routes,
+            http_enable: self.http_enable,
             http_addr: self.http_addr,
             tls_enable: self.tls_enable,
             tls_addr: self.tls_addr,
             tls_cert_file: self.tls_cert_file,
             tls_key_file: self.tls_key_file,
+            tls_servers: self.tls_servers,
             acme_domains,
             acme_email: self.acme_email.trim().to_owned(),
             acme_cache_dir: self.acme_cache_dir,
@@ -439,7 +597,7 @@ fn parse_required_url(raw: &str, name: &str) -> Result<HttpUrl, Error> {
     Ok(url)
 }
 
-fn parse_routes(values: &[RouteValues]) -> Result<(Vec<Route>, Vec<String>), Error> {
+fn parse_routes(values: &[RouteValues], multi: bool) -> Result<(Vec<Route>, Vec<String>), Error> {
     if values.is_empty() {
         return Err("at least one route is required".into());
     }
@@ -453,9 +611,6 @@ fn parse_routes(values: &[RouteValues]) -> Result<(Vec<Route>, Vec<String>), Err
             parse_required_url(&value.upstream_url, &format!("{name} upstream URL"))?;
         let public_url = parse_required_url(&value.public_url, &format!("{name} public URL"))?;
         let public_host = public_url.hostname().to_ascii_lowercase();
-        if !seen_public_hosts.insert(public_host.clone()) {
-            return Err(format!("duplicate route public host {public_host:?}").into());
-        }
         let mut acme_domain = value.acme_domain.trim().to_owned();
         if acme_domain.is_empty() {
             acme_domain = public_host;
@@ -464,11 +619,19 @@ fn parse_routes(values: &[RouteValues]) -> Result<(Vec<Route>, Vec<String>), Err
         if seen_acme_domains.insert(acme_domain.clone()) {
             acme_domains.push(acme_domain.clone());
         }
-        routes.push(Route {
+        let route = Route {
             upstream_url,
             public_url,
             acme_domain,
-        });
+        };
+        if multi && route.public_port().is_none() {
+            return Err(format!("{name} has invalid public URL port").into());
+        }
+        let key = route.key(multi);
+        if !seen_public_hosts.insert(key.clone()) {
+            return Err(format!("duplicate route public host {key:?}").into());
+        }
+        routes.push(route);
     }
     Ok((routes, acme_domains))
 }
@@ -542,11 +705,14 @@ struct TomlRoute {
 
 #[derive(Deserialize, Default)]
 struct TomlServer {
+    http_enable: Option<bool>,
     http_addr: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct TomlTls {
+    servers: Option<Vec<TlsServer>>,
+    domains: Option<Vec<String>>,
     enable: Option<bool>,
     addr: Option<String>,
     cert_file: Option<String>,
@@ -598,11 +764,14 @@ fn raw_from_toml_file(path: &str) -> Result<Raw, std::io::Error> {
                 })
                 .collect()
         }),
+        http_enable: cfg.server.http_enable,
         http_addr: cfg.server.http_addr,
         tls_enable: cfg.tls.enable,
         tls_addr: cfg.tls.addr,
         tls_cert_file: cfg.tls.cert_file,
         tls_key_file: cfg.tls.key_file,
+        tls_servers: cfg.tls.servers,
+        tls_domains: cfg.tls.domains,
         acme_email: cfg.tls.acme_email,
         acme_cache_dir: cfg.tls.acme_cache_dir,
         allowed_hosts: cfg.proxy.allowed_hosts,
@@ -635,10 +804,12 @@ const FLAGS: &[(&[&str], &str, FlagKind)] = &[
     (&["c", "config"], "config", FlagKind::Str),
     (&["route"], "route", FlagKind::Str),
     (&["h", "http-addr"], "http-addr", FlagKind::Str),
+    (&["http-enable"], "http-enable", FlagKind::Bool),
     (&["tls-enable"], "tls-enable", FlagKind::Bool),
     (&["tls-addr"], "tls-addr", FlagKind::Str),
     (&["tls-cert-file"], "tls-cert-file", FlagKind::Str),
     (&["tls-key-file"], "tls-key-file", FlagKind::Str),
+    (&["tls-domains"], "tls-domains", FlagKind::Str),
     (&["acme-email"], "acme-email", FlagKind::Str),
     (&["acme-cache-dir"], "acme-cache-dir", FlagKind::Str),
     (&["a", "allowed-hosts"], "allowed-hosts", FlagKind::Str),
@@ -771,10 +942,12 @@ fn parse_flags(args: &[String]) -> Result<Cli, Error> {
             "config" => cli.config_path = Some(value),
             "route" => raw.routes = Some(parse_route_values(&routes.join(";"))?),
             "http-addr" => raw.http_addr = Some(value),
+            "http-enable" => raw.http_enable = Some(as_bool(&value)),
             "tls-enable" => raw.tls_enable = Some(as_bool(&value)),
             "tls-addr" => raw.tls_addr = Some(value),
             "tls-cert-file" => raw.tls_cert_file = Some(value),
             "tls-key-file" => raw.tls_key_file = Some(value),
+            "tls-domains" => raw.tls_domains = Some(split_csv(&value)),
             "acme-email" => raw.acme_email = Some(value),
             "acme-cache-dir" => raw.acme_cache_dir = Some(value),
             "allowed-hosts" => raw.allowed_hosts = Some(split_csv(&value)),
@@ -877,12 +1050,14 @@ Options:
   -c, --config PATH                  Config file path (default /etc/proxemby/proxemby.toml)
       --route ROUTE                  Route as upstream_url,public_url[,acme_domain]; may be repeated
   -h, --http-addr ADDR               HTTP listen address
+      --http-enable=false           Disable HTTP listener (default true)
   -a, --allowed-hosts HOSTS          Comma-separated resource proxy host allowlist
   -d, --debug                        Enable debug logging (same as --log-level debug)
       --tls-enable                   Enable built-in HTTPS (ACME or PEM files)
       --tls-addr ADDR                HTTPS listen address
       --tls-cert-file FILE           PEM certificate chain (with --tls-key-file)
       --tls-key-file FILE            PEM private key (with --tls-cert-file)
+      --tls-domains DOMAINS           Override ACME domains (comma-separated)
       --acme-email EMAIL             ACME account email
       --acme-cache-dir DIR           ACME certificate cache directory
       --playbackinfo-max-bytes N     Maximum PlaybackInfo JSON body size
@@ -959,6 +1134,153 @@ mod tests {
         assert_eq!(
             cfg.allowed_hosts,
             vec!["vod.us.emby.com", "cdn.example.com"]
+        );
+    }
+
+    const MULTI_TLS_CONFIG: &str = r#"
+[[routes]]
+upstream_url = "https://a.example.com"
+public_url = "https://192.168.11.100:1000"
+[[routes]]
+upstream_url = "https://b.example.com"
+public_url = "https://192.168.11.100:2000"
+[server]
+http_enable = false
+[tls]
+enable = true
+cert_file = "/default.pem"
+key_file = "/default.key"
+[[tls.servers]]
+addr = ":1000"
+[[tls.servers]]
+addr = "127.0.0.1:2000"
+cert_file = "/other.pem"
+key_file = "/other.key"
+"#;
+
+    #[test]
+    fn multi_tls_config_and_legacy_compatibility() {
+        let path = write_config(MULTI_TLS_CONFIG);
+        let cfg = sources(&["--config", &path], &NO_ENV).unwrap();
+        assert!(!cfg.http_enable);
+        assert!(cfg.multi_tls());
+        assert_eq!(cfg.tls_servers.len(), 2);
+        assert_eq!(cfg.tls_servers[0].port(), Some(1000));
+        assert!(cfg.tls_servers[0].cert_file.is_empty());
+        assert_eq!(cfg.tls_servers[1].cert_file, "/other.pem");
+        assert_eq!(cfg.tls_cert_file, "/default.pem");
+        assert_eq!(cfg.routes[0].key(true), "192.168.11.100:1000");
+        assert_eq!(cfg.routes[1].key(true), "192.168.11.100:2000");
+        assert_eq!(
+            crate::server::route_names(&cfg),
+            ["192.168.11.100:1000", "192.168.11.100:2000"]
+        );
+        let cfg = sources(&["--config", &path, "--http-enable"], &NO_ENV).unwrap();
+        assert!(cfg.http_enable);
+        std::fs::remove_file(path).unwrap();
+
+        let cfg = sources(
+            &[
+                "--route",
+                "https://a.example.com,https://a.proxy.example.com",
+            ],
+            &NO_ENV,
+        )
+        .unwrap();
+        assert!(cfg.http_enable);
+        assert!(!cfg.multi_tls());
+        assert_eq!(cfg.routes[0].key(false), "a.proxy.example.com");
+        assert_eq!(cfg.acme_domains, ["a.proxy.example.com"]);
+    }
+
+    #[test]
+    fn multi_tls_rejects_ambiguous_or_unserved_routes_and_partial_certificates() {
+        for invalid in [
+            MULTI_TLS_CONFIG.replace("https://192.168.11.100:2000", "https://192.168.11.100:1000"),
+            MULTI_TLS_CONFIG.replace("https://192.168.11.100:2000", "https://192.168.11.100:3000"),
+            MULTI_TLS_CONFIG.replace("127.0.0.1:2000", ":1000"),
+            MULTI_TLS_CONFIG.replace("127.0.0.1:2000", ":0"),
+            MULTI_TLS_CONFIG.replace(
+                "https://192.168.11.100:2000",
+                "https://192.168.11.100:99999",
+            ),
+            MULTI_TLS_CONFIG.replace("key_file = \"/other.key\"", "key_file = \"\""),
+            MULTI_TLS_CONFIG.replace("key_file = \"/default.key\"", "key_file = \"\""),
+            MULTI_TLS_CONFIG.replace("enable = true", "enable = false"),
+        ] {
+            let path = write_config(&invalid);
+            assert!(sources(&["--config", &path], &NO_ENV).is_err(), "{invalid}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn acme_multi_listener_domains_and_ipv6_public_port() {
+        let path = write_config(
+            r#"
+[[routes]]
+upstream_url = "https://a.example.com"
+public_url = "https://a.proxy.example.com"
+acme_domain = "cert.example.com"
+[[routes]]
+upstream_url = "https://b.example.com"
+public_url = "https://[2001:db8::1]:2000"
+[server]
+http_enable = false
+[tls]
+enable = true
+[[tls.servers]]
+addr = ":443"
+[[tls.servers]]
+addr = "[::]:2000"
+cert_file = "/ipv6.pem"
+key_file = "/ipv6.key"
+"#,
+        );
+        let cfg = sources(&["--config", &path], &NO_ENV).unwrap();
+        assert_eq!(cfg.acme_domains, ["cert.example.com"]);
+        assert_eq!(cfg.routes[0].public_port(), Some(443));
+        assert_eq!(cfg.routes[1].key(true), "[2001:db8::1]:2000");
+        assert_eq!(cfg.tls_servers[1].port(), Some(2000));
+        let content = std::fs::read_to_string(&path).unwrap().replace(
+            "[tls]\nenable = true",
+            "[tls]\nenable = true\ndomains = [\"explicit.example.com\"]",
+        );
+        std::fs::write(&path, content).unwrap();
+        let cfg = sources(&["--config", &path], &NO_ENV).unwrap();
+        assert_eq!(cfg.acme_domains, ["explicit.example.com"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn explicit_acme_domains_override_inference_and_http_env_works() {
+        let cfg = sources(
+            &[
+                "--route",
+                "https://a.example.com,https://old.example.com,legacy.example.com",
+                "--tls-enable",
+                "--tls-domains",
+                "A.example.com,a.example.com,b.example.com",
+            ],
+            &[
+                ("PROXEMBY_HTTP_ENABLE", "false"),
+                ("PROXEMBY_TLS_DOMAINS", "env.example.com"),
+            ],
+        )
+        .unwrap();
+        assert!(!cfg.http_enable);
+        assert_eq!(cfg.acme_domains, ["a.example.com", "b.example.com"]);
+        assert_eq!(cfg.routes[0].acme_domain, "legacy.example.com");
+        assert!(
+            sources(
+                &[
+                    "--route",
+                    "https://a.example.com,https://old.example.com",
+                    "--http-enable=false"
+                ],
+                &NO_ENV
+            )
+            .is_err()
         );
     }
 

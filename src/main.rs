@@ -122,17 +122,19 @@ async fn run(cfg: Config, logger: Logger) -> Result<(), String> {
         stats = Some(Arc::new(Stats::open(&server::route_names(&cfg), path)?));
     }
     let proxy = Server::with_stats(&cfg, logger.clone(), store, stats.clone());
-    let http_listener = server::bind(&cfg.http_addr)
-        .await
-        .map_err(|e| format!("listen {}: {e}", cfg.http_addr))?;
-    info!(logger, "proxemby listening", "scheme" => "http", "addr" => cfg.http_addr.as_str());
     let shutdown = Shutdown::new();
     let mut servers = tokio::task::JoinSet::new();
-    servers.spawn(server::serve_http(
-        http_listener,
-        proxy.clone(),
-        shutdown.signal(),
-    ));
+    if cfg.http_enable {
+        let http_listener = server::bind(&cfg.http_addr)
+            .await
+            .map_err(|e| format!("listen {}: {e}", cfg.http_addr))?;
+        info!(logger, "proxemby listening", "scheme" => "http", "addr" => cfg.http_addr.as_str());
+        servers.spawn(server::serve_http(
+            http_listener,
+            proxy.clone(),
+            shutdown.signal(),
+        ));
+    }
     if let Some(stats) = &stats {
         if !cfg.stats_addr.is_empty() {
             let admin = server::bind(&cfg.stats_addr)
@@ -200,12 +202,27 @@ async fn serve_tls(
     servers: &mut tokio::task::JoinSet<std::io::Result<()>>,
     logger: &Logger,
 ) -> Result<(), String> {
-    // Explicit PEM files take priority over ACME.
-    let (tls_config, challenge) = if !cfg.tls_cert_file.is_empty() {
+    // A legacy listener is represented by one entry inheriting the global TLS
+    // settings. Configured servers replace the legacy address entirely.
+    let legacy = [config::TlsServer {
+        addr: cfg.tls_addr.clone(),
+        cert_file: String::new(),
+        key_file: String::new(),
+    }];
+    let listeners = if cfg.multi_tls() {
+        cfg.tls_servers.as_slice()
+    } else {
+        &legacy
+    };
+    // All listeners inheriting the default share its TLS config, ACME state,
+    // and session cache. Explicit PEM pairs each have an isolated config.
+    let default = if !listeners.iter().any(|s| s.cert_file.is_empty()) {
+        None
+    } else if !cfg.tls_cert_file.is_empty() {
         let config =
             server::pem_server_config(Path::new(&cfg.tls_cert_file), Path::new(&cfg.tls_key_file))?;
         info!(logger, "proxemby tls PEM configured", "cert_file" => cfg.tls_cert_file.as_str());
-        (Arc::new(config), None)
+        Some((Arc::new(config), None))
     } else {
         let mut acme = AcmeConfig::new_with_client_config(
             &cfg.acme_domains,
@@ -232,20 +249,37 @@ async fn serve_tls(
                 }
             }
         });
-        (tls_config, Some(challenge))
+        Some((tls_config, Some(challenge)))
     };
 
-    let tls_listener = server::bind(&cfg.tls_addr)
-        .await
-        .map_err(|e| format!("listen {}: {e}", cfg.tls_addr))?;
-    info!(logger, "proxemby listening", "scheme" => "https", "addr" => cfg.tls_addr.as_str());
-    servers.spawn(server::serve_tls(
-        tls_listener,
-        proxy,
-        tls_config,
-        challenge,
-        shutdown.signal(),
-    ));
+    // Validate all certificates and bind all HTTPS sockets before serving
+    // requests on any of them.
+    let mut bound = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let (tls_config, challenge) = if listener.cert_file.is_empty() {
+            default.as_ref().expect("default TLS config").clone()
+        } else {
+            let config = server::pem_server_config(
+                Path::new(&listener.cert_file),
+                Path::new(&listener.key_file),
+            )?;
+            (Arc::new(config), None)
+        };
+        let socket = server::bind(&listener.addr)
+            .await
+            .map_err(|e| format!("listen {}: {e}", listener.addr))?;
+        info!(logger, "proxemby listening", "scheme" => "https", "addr" => listener.addr.as_str());
+        bound.push((socket, tls_config, challenge));
+    }
+    for (socket, tls_config, challenge) in bound {
+        servers.spawn(server::serve_tls(
+            socket,
+            proxy.clone(),
+            tls_config,
+            challenge,
+            shutdown.signal(),
+        ));
+    }
     Ok(())
 }
 

@@ -96,6 +96,10 @@ enable = false
 # Optional. Default: ":443".
 addr = ":443"
 
+# Optional. Set both to use a PEM certificate instead of ACME.
+# cert_file = "/etc/proxemby/fullchain.pem"
+# key_file = "/etc/proxemby/privkey.pem"
+
 # Optional. Default: empty.
 acme_email = ""
 
@@ -172,8 +176,10 @@ Command-line flags:
 | `-h`, `--http-addr` | HTTP listen address. |
 | `-a`, `--allowed-hosts` | Comma-separated initial resource proxy host allowlist. |
 | `-d`, `--debug` | Legacy alias for `--log-level debug`. |
-| `--tls-enable` | Enable built-in HTTPS with ACME. |
+| `--tls-enable` | Enable built-in HTTPS (ACME or PEM files). |
 | `--tls-addr` | HTTPS listen address when TLS is enabled. |
+| `--tls-cert-file` | PEM certificate chain, paired with `--tls-key-file`. |
+| `--tls-key-file` | Unencrypted PEM private key, paired with `--tls-cert-file`. |
 | `--acme-email` | ACME account email. |
 | `--acme-cache-dir` | ACME certificate cache directory. Relative paths are resolved from the proxemby process working directory. |
 | `--playbackinfo-max-bytes` | Maximum PlaybackInfo JSON body size to buffer for URL rewriting. |
@@ -198,8 +204,10 @@ Environment variables:
 | --- | --- | --- | --- |
 | `PROXEMBY_ROUTE` | yes | | Semicolon-separated routes as `upstream_url,public_url[,acme_domain]`. |
 | `PROXEMBY_HTTP_ADDR` | no | `:8080` | HTTP listen address. |
-| `PROXEMBY_TLS_ENABLE` | no | `false` | Enable built-in HTTPS with ACME. |
+| `PROXEMBY_TLS_ENABLE` | no | `false` | Enable built-in HTTPS (ACME or PEM files). |
 | `PROXEMBY_TLS_ADDR` | no | `:443` | HTTPS listen address when TLS is enabled. |
+| `PROXEMBY_TLS_CERT_FILE` | no | | PEM certificate chain. |
+| `PROXEMBY_TLS_KEY_FILE` | no | | Unencrypted PEM private key. |
 | `PROXEMBY_ACME_EMAIL` | no | | ACME account email. |
 | `PROXEMBY_ACME_CACHE_DIR` | no | `.acme-cache` | ACME certificate cache directory. Relative paths are resolved from the proxemby process working directory. |
 | `PROXEMBY_ALLOWED_HOSTS` | no | | Comma-separated initial resource proxy host allowlist. |
@@ -218,6 +226,34 @@ Environment variables:
 | `PROXEMBY_LOG_TIME` | no | `true` | Include time in log output. |
 | `PROXEMBY_DEBUG` | no | `false` | Legacy alias for `PROXEMBY_LOG_LEVEL=debug`. |
 
+## HTTPS with your own certificate
+
+Set both certificate paths to serve HTTPS using an existing certificate (a
+self-signed certificate, a private CA or a public CA):
+
+```toml
+[tls]
+enable = true
+addr = ":8443"
+cert_file = "/etc/proxemby/fullchain.pem"
+key_file = "/etc/proxemby/privkey.pem"
+```
+
+Set the route's `public_url` to its actual HTTPS URL, including a non-default
+port when needed. The certificate chain must be PEM encoded with the leaf
+first, followed by any intermediates; the private key must be unencrypted PEM
+(PKCS#8, PKCS#1 or SEC1). Use one certificate with SANs covering all configured
+public hostnames (or IP addresses). Clients must trust the issuing CA or the
+self-signed certificate and verify the hostname as usual.
+
+Both paths must be set together. If both are empty, the existing ACME mode is
+used. With the files set, no ACME request or challenge is made. Invalid or
+mismatched files cause startup to fail; the server never falls back to ACME.
+Relative paths are resolved from the process working directory. Protect the
+private key and restart proxemby after replacing certificate files. For Docker,
+mount the files read-only and ensure the container user can read them; publish
+the configured TLS port (for example `-p 8443:8443`).
+
 ## Behavior
 
 - Normal Emby API traffic is routed by request `Host` and reverse proxied to the matching route's `upstream_url`.
@@ -227,7 +263,7 @@ Environment variables:
 - `/_proxy/` only allows hosts discovered from that route's rewritten `PlaybackInfo` URLs or explicitly listed in `PROXEMBY_ALLOWED_HOSTS`.
 - Media/resource proxying is streamed without buffering; only PlaybackInfo (and, with allowed users set, login) JSON is buffered, with a size limit.
 - TLS ACME certificate domains come from each route's `acme_domain`; if omitted, the route's `public_url` hostname is used.
-- Certificates are issued by Let's Encrypt with the TLS-ALPN-01 challenge, so the TLS listener must be reachable on port 443 of each domain.
+- Without PEM files, certificates are issued by Let's Encrypt with the TLS-ALPN-01 challenge, so the TLS listener must be reachable on port 443 of each domain. With PEM files, ACME is not used.
 - HTTPS serves HTTP/2 and HTTP/1.1. Connections to upstream servers are pooled and negotiate HTTP/2 when the upstream supports it; WebSocket upgrades always use HTTP/1.1.
 - Client IP allowlisting is disabled by default; set `PROXEMBY_ALLOWED_CLIENTS` to enable it.
 - Set `PROXEMBY_ALLOWED_USERS` to keep the proxy to yourself. Only logins made through proxemby by those upstream users are accepted; any other request needs an access token from such a login and gets `401` otherwise. Logins by other users get `401` and their upstream session is logged out. Pre-login endpoints (`/System/Info/Public`, login, `/web/` static files) and `GET` image requests stay public, and `/Users/Public` returns an empty list.

@@ -1,7 +1,10 @@
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::{Acceptor, ResolvesServerCert};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -49,6 +52,23 @@ pub fn server_config(resolver: Arc<dyn ResolvesServerCert>) -> ServerConfig {
         config.ticketer = ticketer;
     }
     config
+}
+
+/// Loads a PEM certificate chain and its matching unencrypted private key.
+/// The first certificate is the server certificate; remaining certificates
+/// are intermediates. No ACME client is needed.
+pub fn pem_server_config(cert_file: &Path, key_file: &Path) -> Result<ServerConfig, String> {
+    let certs = CertificateDer::pem_file_iter(cert_file)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("load TLS certificates {}: {e}", cert_file.display()))?;
+    if certs.is_empty() {
+        return Err(format!("no TLS certificates in {}", cert_file.display()));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_file)
+        .map_err(|e| format!("load TLS private key {}: {e}", key_file.display()))?;
+    let certified = CertifiedKey::from_der(certs, key, &provider())
+        .map_err(|e| format!("invalid TLS certificate and private key: {e}"))?;
+    Ok(server_config(Arc::new(SingleCertAndKey::from(certified))))
 }
 
 /// Accepts TLS connections until `signal` fires. ACME TLS-ALPN-01 validation

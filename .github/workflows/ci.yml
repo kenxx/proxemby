@@ -61,6 +61,12 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-  alpine:
-    name: Alpine package
-    uses: ./.github/workflows/alpine.yml
+  changesets:
+    name: Changesets
+    needs: [lint, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    uses: ./.github/workflows/changesets.yml

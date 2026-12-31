@@ -53,7 +53,7 @@ rc-service proxemby restart
 ```
 
 Alpine's protected /etc paths preserve locally modified configurations on
-upgrade; compare any generated .apk-new file. The CI workflow builds and
+upgrade; compare any generated .apk-new file. The release workflow builds and
 installs this package in a fresh Alpine 3.23 container without starting OpenRC.
 
 ## Docker
@@ -446,5 +446,9 @@ npm ci
 npx changeset
 ```
 
-Merging to `main` opens a release pull request; merging that pull request tags
-the version and publishes the release binaries, Debian package and Docker image.
+CI runs formatting, Clippy, version consistency and tests for pull requests and
+main pushes. Only a successful main CI runs Changesets, which opens or updates
+a versioned release pull request (for example, `chore: release v0.6.0`).
+Merging that pull request tags the version and compiles one static musl binary
+for the tarball, Debian package, Alpine APK (including a clean install test)
+and Docker image. No release packages are built during ordinary CI.

@@ -1,0 +1,10 @@
+# Uses the exact static binary published in the release archive.
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY proxemby /usr/bin/proxemby
+COPY proxemby.toml /etc/proxemby/proxemby.toml
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/bin/proxemby"]
+CMD ["--config", "/etc/proxemby/proxemby.toml"]

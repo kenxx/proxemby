@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+
+description="proxemby Emby edge proxy"
+supervisor=supervise-daemon
+command="/usr/bin/proxemby"
+command_args="--config /etc/proxemby/proxemby.toml"
+directory="/var/lib/proxemby"
+pidfile="/run/proxemby.pid"
+required_files="/etc/proxemby/proxemby.toml"
+respawn_delay=5
+respawn_max=5
+respawn_period=60
+retry="TERM/15/KILL/5"
+error_logger="logger -t proxemby"
+
+depend() {
+	need net
+	use logger
+}
+
+start_pre() {
+	checkpath --directory --mode 0750 "$directory"
+}

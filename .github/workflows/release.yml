@@ -84,3 +84,10 @@ jobs:
           files: |
             dist/proxemby-linux-amd64.tar.gz
             dist/proxemby_${{ steps.version.outputs.version }}_amd64.deb
+
+  linux-alpine-amd64:
+    name: Build and publish Alpine APK
+    needs: linux-amd64
+    uses: ./.github/workflows/alpine.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}

@@ -21,6 +21,41 @@ cargo run --release -- --route https://us.emby.com,https://proxemby.example.com
 
 Then point the Emby client at the route's `public_url`.
 
+## Alpine Linux
+
+Releases provide a native x86_64 Alpine package in addition to the existing
+Debian package and standalone binary archive. The APK installs the static
+musl binary at `/usr/bin/proxemby`, the default configuration at
+`/etc/proxemby/proxemby.toml`, and an OpenRC service at
+`/etc/init.d/proxemby`. Its dependencies include CA certificates and OpenRC.
+
+Download `proxemby-VERSION-r0.apk` and its matching `.sha256` file from the
+same GitHub Release. Verify the checksum before installing:
+
+```sh
+sha256sum -c proxemby-VERSION-r0.apk.sha256
+apk add --allow-untrusted ./proxemby-VERSION-r0.apk
+```
+
+Replace VERSION with the release version (without the leading `v`). The
+package is signed with an ephemeral build key rather than a trusted Alpine
+repository key. Only use the trust exception for a package you have verified
+from the official release. Do not change the system's global APK trust policy.
+
+Edit `/etc/proxemby/proxemby.toml` before starting the service. Neither
+installation nor upgrades start or restart the service automatically:
+
+```sh
+rc-update add proxemby default
+rc-service proxemby start
+# After an upgrade or configuration change:
+rc-service proxemby restart
+```
+
+Alpine's protected /etc paths preserve locally modified configurations on
+upgrade; compare any generated .apk-new file. The CI workflow builds and
+installs this package in a fresh Alpine 3.23 container without starting OpenRC.
+
 ## Docker
 
 Release images are published to GitHub Container Registry:

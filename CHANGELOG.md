@@ -1,5 +1,12 @@
 # proxemby
 
+## 0.5.0
+
+### Minor Changes
+
+- e978367: Publish a native x86_64 Alpine APK with the static binary, default configuration, OpenRC service, and SHA256 checksum, alongside the existing release assets.
+- e978367: Support serving HTTPS with a custom PEM certificate chain and private key. Preserve ACME as the default mode when no files are configured.
+
 ## 0.4.0
 
 ### Minor Changes

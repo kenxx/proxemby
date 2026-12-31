@@ -69,7 +69,7 @@ impl RouteProxy {
         logger: Logger,
     ) -> RouteProxy {
         let registry = Arc::new(Registry::new(&cfg.allowed_hosts));
-        let route_key = route.public_url.hostname().to_ascii_lowercase();
+        let route_key = route.key(cfg.multi_tls());
         let mut rewriter = Rewriter::new(route.public_url.clone(), registry.clone());
         if let Some(store) = &auth {
             let store = store.clone();
@@ -324,7 +324,13 @@ impl RouteProxy {
         let client_upgrade = request_upgrade
             .as_ref()
             .map(|_| hyper::upgrade::on(&mut req));
-        let in_host = request_host(&req).to_owned();
+        let in_host = if self.cfg.multi_tls() && conn.tls {
+            // A port-routed connection must not forward another route's
+            // client-supplied authority to the upstream server.
+            self.route.public_url.host.clone()
+        } else {
+            request_host(&req).to_owned()
+        };
         let (parts, body) = req.into_parts();
         let mut headers = parts.headers;
         prepare_outbound_headers(&mut headers, request_upgrade.as_ref());

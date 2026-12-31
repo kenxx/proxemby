@@ -19,6 +19,9 @@ upstream_url = "https://us2.emby.com"
 public_url = "https://proxemby2.example.com"
 
 [server]
+# Disable HTTP when proxemby should serve HTTPS only.
+http_enable = true
+
 # HTTP listen address. Use ":8080" to listen on all interfaces.
 http_addr = ":8080"
 
@@ -26,13 +29,16 @@ http_addr = ":8080"
 # Enable built-in HTTPS (ACME/Let's Encrypt by default).
 enable = false
 
-# HTTPS listen address used when TLS is enabled.
+# Legacy HTTPS listen address used when no tls.servers are configured.
 addr = ":443"
 
 # Optional PEM certificate and unencrypted key; set both to disable ACME.
 # Use a certificate covering all route public hostnames.
 # cert_file = "/etc/proxemby/fullchain.pem"
 # key_file = "/etc/proxemby/privkey.pem"
+
+# Optional explicit ACME domains; otherwise inferred from routes.
+# domains = ["proxemby.example.com", "proxemby2.example.com"]
 
 # Optional ACME account email.
 acme_email = ""
@@ -41,6 +47,17 @@ acme_email = ""
 # the proxemby process working directory. Use an absolute path in production,
 # for example "/var/lib/proxemby/acme-cache".
 acme_cache_dir = ".acme-cache"
+
+# Optional independent HTTPS listeners (replace addr above).
+# Each port must match an HTTPS public_url port in routes.
+# An omitted certificate pair inherits the global TLS settings.
+# [[tls.servers]]
+# addr = ":1000"
+#
+# [[tls.servers]]
+# addr = "192.168.11.100:2000"
+# cert_file = "/etc/proxemby/other.pem"
+# key_file = "/etc/proxemby/other.key"
 
 [proxy]
 # Hosts that are allowed for the /_proxy/ resource endpoint before they are

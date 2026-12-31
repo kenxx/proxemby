@@ -121,6 +121,9 @@ upstream_url = "https://us2.emby.com"
 public_url = "https://proxemby2.example.com"
 
 [server]
+# Optional. Default: true. Set false to disable HTTP.
+http_enable = true
+
 # Optional. Default: ":8080".
 http_addr = ":8080"
 
@@ -128,12 +131,15 @@ http_addr = ":8080"
 # Optional. Default: false.
 enable = false
 
-# Optional. Default: ":443".
+# Optional. Default: ":443". Used when tls.servers is absent or empty.
 addr = ":443"
 
 # Optional. Set both to use a PEM certificate instead of ACME.
 # cert_file = "/etc/proxemby/fullchain.pem"
 # key_file = "/etc/proxemby/privkey.pem"
+
+# Optional. Overrides ACME domains inferred from routes.
+# domains = ["proxemby.example.com", "proxemby2.example.com"]
 
 # Optional. Default: empty.
 acme_email = ""
@@ -209,12 +215,14 @@ Command-line flags:
 | `-c`, `--config` | Config file path. |
 | `--route` | Route as `upstream_url,public_url[,acme_domain]`; may be repeated and may contain semicolon-separated routes. |
 | `-h`, `--http-addr` | HTTP listen address. |
+| `--http-enable=false` | Disable plain HTTP (default enabled). |
 | `-a`, `--allowed-hosts` | Comma-separated initial resource proxy host allowlist. |
 | `-d`, `--debug` | Legacy alias for `--log-level debug`. |
 | `--tls-enable` | Enable built-in HTTPS (ACME or PEM files). |
 | `--tls-addr` | HTTPS listen address when TLS is enabled. |
 | `--tls-cert-file` | PEM certificate chain, paired with `--tls-key-file`. |
 | `--tls-key-file` | Unencrypted PEM private key, paired with `--tls-cert-file`. |
+| `--tls-domains` | Comma-separated explicit ACME domains. |
 | `--acme-email` | ACME account email. |
 | `--acme-cache-dir` | ACME certificate cache directory. Relative paths are resolved from the proxemby process working directory. |
 | `--playbackinfo-max-bytes` | Maximum PlaybackInfo JSON body size to buffer for URL rewriting. |
@@ -239,10 +247,12 @@ Environment variables:
 | --- | --- | --- | --- |
 | `PROXEMBY_ROUTE` | yes | | Semicolon-separated routes as `upstream_url,public_url[,acme_domain]`. |
 | `PROXEMBY_HTTP_ADDR` | no | `:8080` | HTTP listen address. |
+| `PROXEMBY_HTTP_ENABLE` | no | `true` | Enable the plain HTTP listener. |
 | `PROXEMBY_TLS_ENABLE` | no | `false` | Enable built-in HTTPS (ACME or PEM files). |
 | `PROXEMBY_TLS_ADDR` | no | `:443` | HTTPS listen address when TLS is enabled. |
 | `PROXEMBY_TLS_CERT_FILE` | no | | PEM certificate chain. |
 | `PROXEMBY_TLS_KEY_FILE` | no | | Unencrypted PEM private key. |
+| `PROXEMBY_TLS_DOMAINS` | no | | Comma-separated explicit ACME domains. |
 | `PROXEMBY_ACME_EMAIL` | no | | ACME account email. |
 | `PROXEMBY_ACME_CACHE_DIR` | no | `.acme-cache` | ACME certificate cache directory. Relative paths are resolved from the proxemby process working directory. |
 | `PROXEMBY_ALLOWED_HOSTS` | no | | Comma-separated initial resource proxy host allowlist. |
@@ -289,15 +299,78 @@ private key and restart proxemby after replacing certificate files. For Docker,
 mount the files read-only and ensure the container user can read them; publish
 the configured TLS port (for example `-p 8443:8443`).
 
+## Multiple HTTPS listeners (including IP-only access)
+
+Keep routes as resource mappings and put listening sockets and certificate
+settings under TLS. For example, two unrelated Emby servers on one IP:
+
+```toml
+[[routes]]
+upstream_url = "https://embya.example.com"
+public_url = "https://192.168.11.100:1000"
+
+[[routes]]
+upstream_url = "https://embyb.example.com"
+public_url = "https://192.168.11.100:2000"
+
+[server]
+http_enable = false
+
+[tls]
+enable = true
+cert_file = "/etc/proxemby/default.pem"
+key_file = "/etc/proxemby/default.key"
+
+[[tls.servers]]
+addr = ":1000"
+
+[[tls.servers]]
+addr = "192.168.11.100:2000"
+cert_file = "/etc/proxemby/other.pem"
+key_file = "/etc/proxemby/other.key"
+```
+
+- `tls.servers` is a TOML array of tables; each `addr` accepts the same
+  addresses as `tls.addr`, including `:PORT` or `IP:PORT`. A nonempty
+  array replaces `tls.addr`; the legacy socket is not opened. Omit the
+  array to keep the original Host routing and certificate behavior.
+- The actual **local HTTPS listener port** selects the routes with that
+  effective `public_url` port (443 when omitted). If only one route matches,
+  its upstream is used regardless of Host or HTTP/2 authority. If several
+  domains share a port, the hostname selects among only that port's routes.
+  The client cannot switch ports by changing its Host header. Public HTTPS
+  ports must match local listener ports in this mode; port translation by
+  an external proxy is not supported by this mode.
+- The certificate pair of a listener overrides the global pair; if omitted,
+  it inherits the global certificate or, if no PEM files are set, the
+  shared ACME configuration. Partial pairs, duplicate addresses, duplicate
+  public host/port combinations and unmatched listener/route ports fail
+  configuration or startup. Certificate SANs must match the client URL.
+- `tls.domains` optionally overrides the ACME domain list, or use
+  `PROXEMBY_TLS_DOMAINS` / `--tls-domains`. Without an override, the legacy
+  route `acme_domain` (otherwise the public hostname) is used. In multi-listener
+  mode only HTTPS routes served by an ACME listener contribute to inference.
+  ACME still requires public TCP 443 to reach an ACME listener; use PEM
+  certificates for IP-only connections.
+- `server.http_enable = false` closes the independent HTTP listener; both
+  protocols cannot be disabled at once. When HTTP is enabled alongside
+  multiple HTTPS listeners, HTTP uses the request authority (hostname and
+  public port, 80 implied when omitted). In legacy mode it still uses Host.
+- Statistics, allowed-user login tokens, and resource signatures are scoped
+  by public host and effective port in multi-listener mode. Legacy Host
+  mode preserves the original identifiers. Switching modes may require
+  clients to log in again; old per-host statistics are not combined with
+  per-port statistics.
+
 ## Behavior
 
-- Normal Emby API traffic is routed by request `Host` and reverse proxied to the matching route's `upstream_url`.
+- Normal Emby API traffic is routed by request `Host` in legacy mode, or by local listener port and hostname in multi-HTTPS mode, then proxied to the matching `upstream_url`.
 - WebSocket upgrade requests use the same reverse proxy path.
 - `PlaybackInfo` JSON responses are scanned for absolute `http` or `https` URL strings.
 - Rewritten resource URLs use the matching route's `public_url` as `public_url/_proxy/{scheme}/{host}/{path}`.
 - `/_proxy/` only allows hosts discovered from that route's rewritten `PlaybackInfo` URLs or explicitly listed in `PROXEMBY_ALLOWED_HOSTS`.
 - Media/resource proxying is streamed without buffering; only PlaybackInfo (and, with allowed users set, login) JSON is buffered, with a size limit.
-- TLS ACME certificate domains come from each route's `acme_domain`; if omitted, the route's `public_url` hostname is used.
+- TLS ACME certificate domains come from `tls.domains` when set, otherwise each applicable route's `acme_domain` or `public_url` hostname.
 - Without PEM files, certificates are issued by Let's Encrypt with the TLS-ALPN-01 challenge, so the TLS listener must be reachable on port 443 of each domain. With PEM files, ACME is not used.
 - HTTPS serves HTTP/2 and HTTP/1.1. Connections to upstream servers are pooled and negotiate HTTP/2 when the upstream supports it; WebSocket upgrades always use HTTP/1.1.
 - Client IP allowlisting is disabled by default; set `PROXEMBY_ALLOWED_CLIENTS` to enable it.

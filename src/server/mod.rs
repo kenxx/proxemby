@@ -91,19 +91,22 @@ fn build_client(http2: bool) -> HttpClient {
 pub struct ConnInfo {
     pub remote: SocketAddr,
     pub tls: bool,
+    pub local_port: Option<u16>,
 }
 
 pub struct Server {
     routes: HashMap<String, Arc<RouteProxy>>,
+    tls_routes: HashMap<u16, HashMap<String, Arc<RouteProxy>>>,
+    multi_tls: bool,
     stats: Option<Arc<Stats>>,
     logger: Logger,
 }
 
-/// The statistics name of each route: its lower-cased public hostname.
+/// The statistics name of each route: legacy hostname or public host and port.
 pub fn route_names(cfg: &Config) -> Vec<String> {
     cfg.routes
         .iter()
-        .map(|route| route.public_url.hostname().to_ascii_lowercase())
+        .map(|route| route.key(cfg.multi_tls()))
         .collect()
 }
 
@@ -134,34 +137,44 @@ impl Server {
         };
         let cfg = Arc::new(cfg.clone());
         let clients = Arc::new(Clients::new());
-        let routes = cfg
-            .routes
-            .iter()
-            .map(|route| {
-                let route_logger = logger.with(vec![
-                    ("route", route.public_url.hostname().into()),
-                    ("public_url", route.public_url.to_string().into()),
-                    ("upstream_url", route.upstream_url.to_string().into()),
-                ]);
-                let name = route.public_url.hostname().to_ascii_lowercase();
-                let route_stats = stats.as_ref().map(|stats| {
-                    stats
-                        .route(&name)
-                        .expect("stats are created from the same routes")
-                });
-                let proxy = RouteProxy::new(
-                    cfg.clone(),
-                    route.clone(),
-                    clients.clone(),
-                    store.clone(),
-                    route_stats,
-                    route_logger,
-                );
-                (name, Arc::new(proxy))
-            })
-            .collect();
+        let multi_tls = cfg.multi_tls();
+        let mut routes = HashMap::new();
+        let mut tls_routes: HashMap<u16, HashMap<String, Arc<RouteProxy>>> = HashMap::new();
+        for route in &cfg.routes {
+            let name = route.key(multi_tls);
+            let route_logger = logger.with(vec![
+                ("route", name.clone().into()),
+                ("public_url", route.public_url.to_string().into()),
+                ("upstream_url", route.upstream_url.to_string().into()),
+            ]);
+            let route_stats = stats.as_ref().map(|stats| {
+                stats
+                    .route(&name)
+                    .expect("stats are created from the same routes")
+            });
+            let proxy = Arc::new(RouteProxy::new(
+                cfg.clone(),
+                route.clone(),
+                clients.clone(),
+                store.clone(),
+                route_stats,
+                route_logger,
+            ));
+            if multi_tls && route.public_url.scheme == "https" {
+                tls_routes
+                    .entry(route.public_port().expect("validated public port"))
+                    .or_default()
+                    .insert(
+                        route.public_url.hostname().to_ascii_lowercase(),
+                        proxy.clone(),
+                    );
+            }
+            routes.insert(name, proxy);
+        }
         Arc::new(Server {
             routes,
+            tls_routes,
+            multi_tls,
             stats,
             logger,
         })
@@ -174,8 +187,35 @@ impl Server {
 
     pub async fn handle(&self, req: Request<Incoming>, conn: ConnInfo) -> Response<ProxyBody> {
         let host = request_host(&req);
-        let key = hostname(host).to_ascii_lowercase();
-        match self.routes.get(&key) {
+        let route = if self.multi_tls && conn.tls {
+            // Never take the port from a client-supplied Host or :authority.
+            conn.local_port
+                .and_then(|port| self.tls_routes.get(&port))
+                .and_then(|routes| {
+                    if routes.len() == 1 {
+                        routes.values().next()
+                    } else {
+                        routes.get(&hostname(host).to_ascii_lowercase())
+                    }
+                })
+        } else if self.multi_tls {
+            // Plain HTTP, when independently enabled, uses the public authority.
+            host.parse::<http::uri::Authority>()
+                .ok()
+                .and_then(|authority| {
+                    let name = hostname(host).to_ascii_lowercase();
+                    let port = authority.port_u16().unwrap_or(80);
+                    let key = if name.contains(':') {
+                        format!("[{name}]:{port}")
+                    } else {
+                        format!("{name}:{port}")
+                    };
+                    self.routes.get(&key)
+                })
+        } else {
+            self.routes.get(&hostname(host).to_ascii_lowercase())
+        };
+        match route {
             Some(route) => route.clone().handle(req, conn).await,
             None => {
                 debug!(self.logger, "route miss", "host" => host, "path" => sanitize_request_uri(req.uri().path(), req.uri().query()));
@@ -272,6 +312,7 @@ pub fn prepare_stream(stream: &TcpStream, remote: SocketAddr, tls: bool) -> Conn
     ConnInfo {
         remote: SocketAddr::new(unmap(remote.ip()), remote.port()),
         tls,
+        local_port: None,
     }
 }
 

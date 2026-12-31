@@ -1,0 +1,19 @@
+# Package an already built, statically linked musl binary.
+pkgname=proxemby
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Host-based Emby edge proxy"
+url="https://github.com/kenxx/proxemby"
+arch="x86_64"
+license="unknown"
+depends="ca-certificates openrc"
+options="!check !strip"
+source="proxemby-bin proxemby.toml proxemby.initd"
+builddir="$srcdir"
+
+package() {
+	install -Dm755 "$srcdir/proxemby-bin" "$pkgdir/usr/bin/proxemby"
+	install -Dm644 "$srcdir/proxemby.toml" "$pkgdir/etc/proxemby/proxemby.toml"
+	install -Dm755 "$srcdir/proxemby.initd" "$pkgdir/etc/init.d/proxemby"
+	install -d -m 0750 "$pkgdir/var/lib/proxemby"
+}

@@ -23,11 +23,16 @@ public_url = "https://proxemby2.example.com"
 http_addr = ":8080"
 
 [tls]
-# Enable built-in HTTPS with ACME/Let's Encrypt.
+# Enable built-in HTTPS (ACME/Let's Encrypt by default).
 enable = false
 
 # HTTPS listen address used when TLS is enabled.
 addr = ":443"
+
+# Optional PEM certificate and unencrypted key; set both to disable ACME.
+# Use a certificate covering all route public hostnames.
+# cert_file = "/etc/proxemby/fullchain.pem"
+# key_file = "/etc/proxemby/privkey.pem"
 
 # Optional ACME account email.
 acme_email = ""

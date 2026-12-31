@@ -1,0 +1,88 @@
+name: Alpine package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag; empty for CI.
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  apk:
+    name: Build and install Alpine APK (x86_64)
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: alpine-musl
+
+      - name: Set version
+        id: version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "release tag does not match package version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build static binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Build Alpine package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist/alpine
+          docker run --rm \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/dist/alpine:/out" \
+            alpine:3.23 sh -ec '
+              apk add --no-cache alpine-sdk ca-certificates openrc
+              sh /work/scripts/package-apk.sh "$1" /work/target/x86_64-unknown-linux-musl/release/proxemby /out
+            ' sh "$VERSION"
+
+      - name: Install in clean Alpine 3.23
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker run --rm \
+            -v "$PWD/dist/alpine:/packages:ro" \
+            -v "$PWD/scripts/test-apk.sh:/test-apk.sh:ro" \
+            alpine:3.23 sh /test-apk.sh "$VERSION" /packages
+
+      - name: Upload CI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: proxemby-alpine-x86_64
+          path: dist/alpine/*
+          if-no-files-found: error
+
+      - name: Publish Alpine assets
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="proxemby-$VERSION-r0.apk"
+          gh release upload "$TAG" "dist/alpine/$name" "dist/alpine/$name.sha256"

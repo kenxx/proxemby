@@ -60,3 +60,7 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  alpine:
+    name: Alpine package
+    uses: ./.github/workflows/alpine.yml

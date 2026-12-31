@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub use admin::serve_admin;
 pub use body::ProxyBody;
 pub use shutdown::{Shutdown, ShutdownSignal};
-pub use tls::{client_config, serve_tls, server_config};
+pub use tls::{client_config, pem_server_config, serve_tls, server_config};
 
 use crate::auth::Store;
 use crate::config::Config;

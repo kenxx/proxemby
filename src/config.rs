@@ -30,6 +30,8 @@ pub struct Config {
     pub http_addr: String,
     pub tls_enable: bool,
     pub tls_addr: String,
+    pub tls_cert_file: String,
+    pub tls_key_file: String,
     pub acme_domains: Vec<String>,
     pub acme_email: String,
     pub acme_cache_dir: String,
@@ -59,6 +61,8 @@ impl Config {
             http_addr: DEFAULT_HTTP_ADDR.into(),
             tls_enable: false,
             tls_addr: DEFAULT_TLS_ADDR.into(),
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
             acme_domains: Vec::new(),
             acme_email: String::new(),
             acme_cache_dir: DEFAULT_ACME_CACHE_DIR.into(),
@@ -124,6 +128,8 @@ struct Values {
     http_addr: String,
     tls_enable: bool,
     tls_addr: String,
+    tls_cert_file: String,
+    tls_key_file: String,
     acme_email: String,
     acme_cache_dir: String,
     allowed_hosts: Vec<String>,
@@ -148,6 +154,8 @@ struct Raw {
     http_addr: Option<String>,
     tls_enable: Option<bool>,
     tls_addr: Option<String>,
+    tls_cert_file: Option<String>,
+    tls_key_file: Option<String>,
     acme_email: Option<String>,
     acme_cache_dir: Option<String>,
     allowed_hosts: Option<Vec<String>>,
@@ -174,6 +182,8 @@ impl Default for Values {
             http_addr: DEFAULT_HTTP_ADDR.into(),
             tls_enable: false,
             tls_addr: DEFAULT_TLS_ADDR.into(),
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
             acme_email: String::new(),
             acme_cache_dir: DEFAULT_ACME_CACHE_DIR.into(),
             allowed_hosts: Vec::new(),
@@ -255,6 +265,12 @@ impl Values {
         if let Some(v) = raw.tls_addr {
             self.tls_addr = value_or_default(&v, DEFAULT_TLS_ADDR);
         }
+        if let Some(v) = raw.tls_cert_file {
+            self.tls_cert_file = v.trim().to_owned();
+        }
+        if let Some(v) = raw.tls_key_file {
+            self.tls_key_file = v.trim().to_owned();
+        }
         if let Some(v) = raw.acme_email {
             self.acme_email = v.trim().to_owned();
         }
@@ -326,6 +342,8 @@ impl Values {
         raw.http_addr = non_empty("PROXEMBY_HTTP_ADDR");
         raw.tls_enable = boolean("PROXEMBY_TLS_ENABLE");
         raw.tls_addr = non_empty("PROXEMBY_TLS_ADDR");
+        raw.tls_cert_file = env.get("PROXEMBY_TLS_CERT_FILE").cloned();
+        raw.tls_key_file = env.get("PROXEMBY_TLS_KEY_FILE").cloned();
         raw.acme_email = non_empty("PROXEMBY_ACME_EMAIL");
         raw.acme_cache_dir = non_empty("PROXEMBY_ACME_CACHE_DIR");
         raw.allowed_hosts = non_empty("PROXEMBY_ALLOWED_HOSTS").map(|v| split_csv(&v));
@@ -372,7 +390,10 @@ impl Values {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (routes, acme_domains) = parse_routes(&self.routes)?;
-        if self.tls_enable && acme_domains.is_empty() {
+        if self.tls_cert_file.is_empty() != self.tls_key_file.is_empty() {
+            return Err("TLS cert_file and key_file must both be set or both be empty".into());
+        }
+        if self.tls_enable && self.tls_cert_file.is_empty() && acme_domains.is_empty() {
             return Err("ACME domains are required when TLS is enabled".into());
         }
         let logging = logging::parse_config(&self.log_level, &self.log_format, self.log_time)?;
@@ -381,6 +402,8 @@ impl Values {
             http_addr: self.http_addr,
             tls_enable: self.tls_enable,
             tls_addr: self.tls_addr,
+            tls_cert_file: self.tls_cert_file,
+            tls_key_file: self.tls_key_file,
             acme_domains,
             acme_email: self.acme_email.trim().to_owned(),
             acme_cache_dir: self.acme_cache_dir,
@@ -526,6 +549,8 @@ struct TomlServer {
 struct TomlTls {
     enable: Option<bool>,
     addr: Option<String>,
+    cert_file: Option<String>,
+    key_file: Option<String>,
     acme_email: Option<String>,
     acme_cache_dir: Option<String>,
 }
@@ -576,6 +601,8 @@ fn raw_from_toml_file(path: &str) -> Result<Raw, std::io::Error> {
         http_addr: cfg.server.http_addr,
         tls_enable: cfg.tls.enable,
         tls_addr: cfg.tls.addr,
+        tls_cert_file: cfg.tls.cert_file,
+        tls_key_file: cfg.tls.key_file,
         acme_email: cfg.tls.acme_email,
         acme_cache_dir: cfg.tls.acme_cache_dir,
         allowed_hosts: cfg.proxy.allowed_hosts,
@@ -610,6 +637,8 @@ const FLAGS: &[(&[&str], &str, FlagKind)] = &[
     (&["h", "http-addr"], "http-addr", FlagKind::Str),
     (&["tls-enable"], "tls-enable", FlagKind::Bool),
     (&["tls-addr"], "tls-addr", FlagKind::Str),
+    (&["tls-cert-file"], "tls-cert-file", FlagKind::Str),
+    (&["tls-key-file"], "tls-key-file", FlagKind::Str),
     (&["acme-email"], "acme-email", FlagKind::Str),
     (&["acme-cache-dir"], "acme-cache-dir", FlagKind::Str),
     (&["a", "allowed-hosts"], "allowed-hosts", FlagKind::Str),
@@ -744,6 +773,8 @@ fn parse_flags(args: &[String]) -> Result<Cli, Error> {
             "http-addr" => raw.http_addr = Some(value),
             "tls-enable" => raw.tls_enable = Some(as_bool(&value)),
             "tls-addr" => raw.tls_addr = Some(value),
+            "tls-cert-file" => raw.tls_cert_file = Some(value),
+            "tls-key-file" => raw.tls_key_file = Some(value),
             "acme-email" => raw.acme_email = Some(value),
             "acme-cache-dir" => raw.acme_cache_dir = Some(value),
             "allowed-hosts" => raw.allowed_hosts = Some(split_csv(&value)),
@@ -848,8 +879,10 @@ Options:
   -h, --http-addr ADDR               HTTP listen address
   -a, --allowed-hosts HOSTS          Comma-separated resource proxy host allowlist
   -d, --debug                        Enable debug logging (same as --log-level debug)
-      --tls-enable                   Enable built-in HTTPS with ACME
+      --tls-enable                   Enable built-in HTTPS (ACME or PEM files)
       --tls-addr ADDR                HTTPS listen address
+      --tls-cert-file FILE           PEM certificate chain (with --tls-key-file)
+      --tls-key-file FILE            PEM private key (with --tls-cert-file)
       --acme-email EMAIL             ACME account email
       --acme-cache-dir DIR           ACME certificate cache directory
       --playbackinfo-max-bytes N     Maximum PlaybackInfo JSON body size
@@ -927,6 +960,67 @@ mod tests {
             cfg.allowed_hosts,
             vec!["vod.us.emby.com", "cdn.example.com"]
         );
+    }
+
+    #[test]
+    fn pem_tls_config_sources_and_pair_validation() {
+        let path = write_config(
+            r#"
+[[routes]]
+upstream_url = "https://emby.example.com"
+public_url = "https://proxemby.example.com"
+[tls]
+enable = true
+cert_file = "/toml/cert.pem"
+key_file = "/toml/key.pem"
+"#,
+        );
+        let cfg = sources(&["--config", &path], &NO_ENV).unwrap();
+        assert!(cfg.tls_enable);
+        assert_eq!(cfg.tls_cert_file, "/toml/cert.pem");
+        assert_eq!(cfg.tls_key_file, "/toml/key.pem");
+
+        let env = [
+            ("PROXEMBY_TLS_CERT_FILE", "/env/cert.pem"),
+            ("PROXEMBY_TLS_KEY_FILE", "/env/key.pem"),
+        ];
+        let cfg = sources(
+            &["--config", &path, "--tls-cert-file", "/cli/cert.pem"],
+            &env,
+        )
+        .unwrap();
+        assert_eq!(cfg.tls_cert_file, "/cli/cert.pem");
+        assert_eq!(cfg.tls_key_file, "/env/key.pem");
+
+        let cfg = sources(
+            &["--config", &path],
+            &[
+                ("PROXEMBY_TLS_CERT_FILE", ""),
+                ("PROXEMBY_TLS_KEY_FILE", ""),
+            ],
+        )
+        .unwrap();
+        assert!(cfg.tls_enable);
+        assert!(cfg.tls_cert_file.is_empty());
+        assert!(cfg.tls_key_file.is_empty());
+        assert_eq!(cfg.acme_domains, vec!["proxemby.example.com"]);
+
+        for flag in ["--tls-cert-file", "--tls-key-file"] {
+            assert!(
+                sources(
+                    &[
+                        "--route",
+                        "https://emby.example.com,https://proxemby.example.com",
+                        "--tls-enable",
+                        flag,
+                        "/only-one.pem"
+                    ],
+                    &NO_ENV
+                )
+                .is_err()
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

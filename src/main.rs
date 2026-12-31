@@ -200,29 +200,40 @@ async fn serve_tls(
     servers: &mut tokio::task::JoinSet<std::io::Result<()>>,
     logger: &Logger,
 ) -> Result<(), String> {
-    let mut acme =
-        AcmeConfig::new_with_client_config(&cfg.acme_domains, Arc::new(server::client_config()))
-            .cache(DirCache::new(cfg.acme_cache_dir.clone()))
-            .directory_lets_encrypt(true);
-    if !cfg.acme_email.is_empty() {
-        acme = acme.contact_push(format!("mailto:{}", cfg.acme_email));
-    }
-    let mut state = acme.state();
-    let challenge = state.challenge_rustls_config();
-    let tls_config = Arc::new(server::server_config(state.resolver()));
-    info!(logger, "proxemby tls acme configured",
-        "domains" => &cfg.acme_domains,
-        "cache_dir" => cfg.acme_cache_dir.as_str(),
-    );
-    let acme_logger = logger.clone();
-    tokio::spawn(async move {
-        while let Some(event) = state.next().await {
-            match event {
-                Ok(ok) => info!(acme_logger, "acme event", "event" => format!("{ok:?}")),
-                Err(err) => error!(acme_logger, "acme error", "error" => format!("{err:?}")),
-            }
+    // Explicit PEM files take priority over ACME.
+    let (tls_config, challenge) = if !cfg.tls_cert_file.is_empty() {
+        let config =
+            server::pem_server_config(Path::new(&cfg.tls_cert_file), Path::new(&cfg.tls_key_file))?;
+        info!(logger, "proxemby tls PEM configured", "cert_file" => cfg.tls_cert_file.as_str());
+        (Arc::new(config), None)
+    } else {
+        let mut acme = AcmeConfig::new_with_client_config(
+            &cfg.acme_domains,
+            Arc::new(server::client_config()),
+        )
+        .cache(DirCache::new(cfg.acme_cache_dir.clone()))
+        .directory_lets_encrypt(true);
+        if !cfg.acme_email.is_empty() {
+            acme = acme.contact_push(format!("mailto:{}", cfg.acme_email));
         }
-    });
+        let mut state = acme.state();
+        let challenge = state.challenge_rustls_config();
+        let tls_config = Arc::new(server::server_config(state.resolver()));
+        info!(logger, "proxemby tls acme configured",
+            "domains" => &cfg.acme_domains,
+            "cache_dir" => cfg.acme_cache_dir.as_str(),
+        );
+        let acme_logger = logger.clone();
+        tokio::spawn(async move {
+            while let Some(event) = state.next().await {
+                match event {
+                    Ok(ok) => info!(acme_logger, "acme event", "event" => format!("{ok:?}")),
+                    Err(err) => error!(acme_logger, "acme error", "error" => format!("{err:?}")),
+                }
+            }
+        });
+        (tls_config, Some(challenge))
+    };
 
     let tls_listener = server::bind(&cfg.tls_addr)
         .await
@@ -232,7 +243,7 @@ async fn serve_tls(
         tls_listener,
         proxy,
         tls_config,
-        Some(challenge),
+        challenge,
         shutdown.signal(),
     ));
     Ok(())

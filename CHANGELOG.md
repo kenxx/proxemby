@@ -1,5 +1,11 @@
 # proxemby
 
+## 0.6.0
+
+### Minor Changes
+
+- 0165a65: Support multiple HTTPS listeners with per-port routing, inherited or per-listener PEM certificates, optional explicit ACME domains, and the ability to disable HTTP. Preserve existing Host-based configurations when no TLS servers are configured.
+
 ## 0.5.0
 
 ### Minor Changes

@@ -466,5 +466,6 @@ Docker image; the GitHub Release becomes public only after both are ready.
 If publication fails, re-run the failed job(s) to reuse the existing build
 artifact (retained for 14 days). A complete re-run may rebuild a missing
 artifact, but never moves an existing tag or overwrites published assets.
-The Release workflow can also be dispatched for an existing release tag;
-new manual releases run their own tests before packaging.
+The Release workflow can also be dispatched for an existing tag created
+with this release workflow; older tags do not contain the new release
+helpers. New manual releases run their own tests before packaging.

@@ -97,11 +97,17 @@ def main():
         print(state(items, tag))
     elif command == "newest":
         print("true" if newest_stable(items, tag) else "false")
-    elif command == "verify-assets":
+    elif command in {"verify-assets", "verify-draft-and-select-latest"}:
         release = release_for_tag(items, tag)
-        if release is None:
-            raise ValueError(f"No release for {tag}")
+        if release is None or not release["draft"]:
+            raise ValueError(f"{tag} is not a draft release")
         verify_assets(release, [Path(arg) for arg in args])
+        if command == "verify-draft-and-select-latest":
+            print("true" if newest_stable(items, tag) else "false")
+    elif command == "can-promote":
+        if state(items, tag) != "published":
+            raise ValueError(f"{tag} has not been published")
+        print("true" if newest_stable(items, tag) else "false")
     else:
         raise ValueError(f"Unknown command: {command}")
 

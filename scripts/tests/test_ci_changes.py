@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("ci_changes", Path(__file__).resolve().parents[1] / "ci-changes.py")
 ci = importlib.util.module_from_spec(spec)
@@ -27,6 +28,7 @@ class VersionOnlyTests(unittest.TestCase):
         self.new = files("0.6.1")
         self.new["CHANGELOG.md"] = "# proxemby\n\n## 0.6.1\n\n- New release\n\n## 0.6.0\n\n- Previous release\n"
         self.changes = [("100644", "100644", "M", path) for path in self.old]
+        self.old[".changeset/quiet-ports.md"] = '---\n"proxemby": patch\n---\n\nRelease notes\n'
         self.changes.append(("100644", "000000", "D", ".changeset/quiet-ports.md"))
 
     def check(self):
@@ -81,6 +83,11 @@ class VersionOnlyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_invalid_consumed_changeset_requires_full_ci(self):
+        self.old[".changeset/quiet-ports.md"] = "not a Changesets file"
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_parse_nul_delimited_git_diff(self):
         entry = b":100644 100644 abc def M\0Cargo.toml\0:100644 000000 def 000 D\0.changeset/a.md\0"
         self.assertEqual(ci.parse_diff(entry), [
@@ -126,3 +133,23 @@ class MainValidationTests(unittest.TestCase):
                 self.run[key] = value
                 self.assertFalse(self.check())
                 self.run[key] = previous
+
+
+class ClassificationBaseTests(unittest.TestCase):
+    def test_non_parent_base_is_rejected(self):
+        base, head, actual = "a" * 40, "b" * 40, "c" * 40
+        with mock.patch.dict(ci.os.environ, {"BASE_SHA": base, "EVENT": "push"}), \
+             mock.patch.object(ci, "git", side_effect=[head.encode(), actual.encode()]):
+            with self.assertRaises(ValueError):
+                ci.classify()
+
+    def test_main_requires_verified_parent_even_after_version_classification(self):
+        base, head = "a" * 40, "b" * 40
+        env = {"BASE_SHA": base, "EVENT": "push", "GITHUB_REPOSITORY": "kenxx/proxemby"}
+        with mock.patch.dict(ci.os.environ, env), \
+             mock.patch.object(ci, "git", side_effect=[head.encode(), base.encode(), b""]), \
+             mock.patch.object(ci, "version_only"), \
+             mock.patch.object(ci, "full_main_validation", return_value=False) as proof:
+            with self.assertRaises(ValueError):
+                ci.classify()
+            proof.assert_called_once_with("kenxx/proxemby", base)

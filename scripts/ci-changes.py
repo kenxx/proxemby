@@ -76,6 +76,9 @@ def version_only(changes, old, new):
             require(CHANGES.fullmatch(path) and path != ".changeset/README.md"
                     and (old_mode, new_mode, status) == ("100644", "000000", "D"),
                     f"Not a release-only path: {path}")
+            text = old(path)
+            header = re.match(r'''\A---\r?\n(?:"proxemby"|'proxemby'|proxemby): (?:patch|minor|major)\r?\n---\r?\n''', text)
+            require(header is not None and bool(text[header.end():].strip()), "Invalid consumed changeset")
             consumed += 1
     require(METADATA <= paths and consumed > 0, "Not a complete version bump")
     previous = unique_json(old("package.json"))["version"]

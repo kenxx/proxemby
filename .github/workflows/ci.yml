@@ -43,8 +43,7 @@ jobs:
         run: python3 scripts/ci-changes.py
       - name: Verify version metadata
         run: node scripts/sync-version.mjs --check
-      - name: Verify version-only Cargo metadata
-        if: steps.classify.outputs.full == 'false'
+      - name: Verify Cargo metadata
         run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
 
   lint:

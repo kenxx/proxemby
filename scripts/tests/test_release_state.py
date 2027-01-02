@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("release_state", Path(__file__).resolve().parents[1] / "release-state.py")
 release = importlib.util.module_from_spec(spec)
@@ -54,3 +55,19 @@ class ReleaseStateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.verify_asset_metadata({"assets": assets}, expected)
                 assets[0][key] = old
+
+
+class PublishGuardTests(unittest.TestCase):
+    def test_published_assets_cannot_be_staged(self):
+        with mock.patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "kenxx/proxemby"}), \
+             mock.patch.object(release.sys, "argv", ["release-state.py", "verify-draft-and-select-latest", "v1.2.3"]), \
+             mock.patch.object(release, "releases", return_value=[entry("v1.2.3")]):
+            with self.assertRaises(ValueError):
+                release.main()
+
+    def test_draft_cannot_be_promoted_to_latest(self):
+        with mock.patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "kenxx/proxemby"}), \
+             mock.patch.object(release.sys, "argv", ["release-state.py", "can-promote", "v1.2.3"]), \
+             mock.patch.object(release, "releases", return_value=[entry("v1.2.3", draft=True)]):
+            with self.assertRaises(ValueError):
+                release.main()

@@ -131,11 +131,9 @@ jobs:
             test "$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -er .digest)" = "$DIGEST"
           done
           test "$(python3 scripts/release-state.py tag-commit "$TAG")" = "$SOURCE"
-          test "$(python3 scripts/release-state.py state "$TAG")" = draft
-          python3 scripts/release-state.py verify-assets "$TAG" \
+          latest="$(python3 scripts/release-state.py verify-draft-and-select-latest "$TAG" \
             dist/proxemby-linux-amd64.tar.gz "dist/proxemby_${version}_amd64.deb" \
-            "dist/alpine/proxemby-$version-r0.apk" "dist/alpine/proxemby-$version-r0.apk.sha256"
-          latest="$(python3 scripts/release-state.py newest "$TAG")"
+            "dist/alpine/proxemby-$version-r0.apk" "dist/alpine/proxemby-$version-r0.apk.sha256")"
           gh release edit "$TAG" --verify-tag --draft=false --latest="$latest"
 
       # This step can be retried after publication without rebuilding or
@@ -147,8 +145,8 @@ jobs:
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           set -euo pipefail
-          test "$(python3 scripts/release-state.py state "$TAG")" = published
-          if [ "$(python3 scripts/release-state.py newest "$TAG")" != true ]; then
+          promote="$(python3 scripts/release-state.py can-promote "$TAG")"
+          if [ "$promote" != true ]; then
             echo "A newer stable release exists; not updating latest"
             exit 0
           fi

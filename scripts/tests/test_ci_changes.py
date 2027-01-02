@@ -178,11 +178,16 @@ class TestedTreeProofTests(unittest.TestCase):
                       "head": self.head, "merge": self.synthetic, "tree": self.tree}
         self.diff = b":100644 100644 abc def M\0src/main.rs\0"
         self.parents = f"{self.commit} {self.base} {self.head}".encode()
+        self.tested = {"sha": self.synthetic, "tree": {"sha": self.tree},
+                       "parents": [{"sha": self.base}, {"sha": self.head}]}
 
     def log(self):
         return "2027-01-02T08:00:00.123Z PROXEMBY_CI_TREE_V1 " + json.dumps(self.proof) + "\n"
 
     def query(self, path):
+        if "/git/commits/" in path:
+            self.assertIn(f"/git/commits/{self.synthetic}", path)
+            return self.tested
         if "/commits/" in path:
             self.assertIn(f"/commits/{self.commit}/pulls", path)
             return [self.pr]
@@ -199,6 +204,8 @@ class TestedTreeProofTests(unittest.TestCase):
 
     def test_exact_synthetic_tree_reused(self):
         self.assertTrue(self.check())
+        self.parents = f"{self.commit} {self.base}".encode()
+        self.assertTrue(self.check())  # squash merge, identical verified tree
 
     def test_mismatched_tree_parent_attempt_or_repo_rejected(self):
         for key, wrong in (("tree", "f" * 40), ("base", "f" * 40), ("head", "f" * 40),
@@ -225,6 +232,13 @@ class TestedTreeProofTests(unittest.TestCase):
         self.jobs[2]["steps"][-1]["conclusion"] = "skipped"
         self.assertFalse(self.check())
 
+    def test_synthetic_commit_api_must_confirm_parents_and_tree(self):
+        self.tested["tree"]["sha"] = "f" * 40
+        self.assertFalse(self.check())
+        self.tested["tree"]["sha"] = self.tree
+        self.tested["parents"].reverse()
+        self.assertFalse(self.check())
+
     def test_non_unique_or_echoed_log_marker_rejected(self):
         log = self.log()
         self.assertFalse(ci.proof_matches(log * 2, self.repo, self.run, self.pr, self.base, self.head, self.tree))
@@ -236,8 +250,8 @@ class TestedTreeProofTests(unittest.TestCase):
             with self.subTest(path=path):
                 with mock.patch.object(ci, "git", side_effect=[self.parents, f":100644 100644 abc def M\0{path}\0".encode()]):
                     self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, lambda _: self.fail("unexpected API call")))
-        with mock.patch.object(ci, "git", return_value=f"{self.commit} {self.base}".encode()):
-            self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, lambda _: self.fail("unexpected API call")))
+        with mock.patch.object(ci, "git", side_effect=[f"{self.commit} {self.base}".encode(), self.diff, self.tree.encode()]):
+            self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, lambda _: []))
 
     def test_parent_main_can_inherit_validated_pr_tree(self):
         run = {"head_sha": self.commit, "head_branch": "main", "event": "push", "path": ".github/workflows/ci.yml",

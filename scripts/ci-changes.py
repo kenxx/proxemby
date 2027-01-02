@@ -177,18 +177,22 @@ def proof_matches(log, repo, run, pr, base, head, tree):
     if not isinstance(proof, dict):
         return False
     merge = proof.get("merge", "")
-    return (isinstance(merge, str) and bool(SHA.fullmatch(merge)) and merge not in {base, head}
+    if (isinstance(merge, str) and SHA.fullmatch(merge) and merge not in {base, head}
             and proof == {"repo": repo, "run": run["id"], "attempt": run["run_attempt"],
                           "pr": pr["number"], "base": base, "head": head, "merge": merge,
-                          "tree": tree})
+                          "tree": tree}):
+        return merge
+    return False
 
 
 def verified_pr_merge(repo, commit, query=gh, read_log=read_proof_log):
     """Reuse only a successful same-repo PR run on this exact merged tree."""
     parents = git("rev-list", "--parents", "-n1", commit).decode().split()
-    if len(parents) != 3 or parents[0] != commit or not all(SHA.fullmatch(value) for value in parents):
+    if len(parents) not in {2, 3} or parents[0] != commit or not all(SHA.fullmatch(value) for value in parents):
         return False
-    _, base, head = parents
+    # A squash merge has just one parent. Resolve its PR head from the
+    # actual completed PR record, never infer it from a commit message.
+    base = parents[1]
     changes = parse_diff(git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, commit))
     if not reusable_source_diff(changes):
         return False
@@ -201,11 +205,13 @@ def verified_pr_merge(repo, commit, query=gh, read_log=read_proof_log):
     prs = query(f"repos/{repo}/commits/{commit}/pulls?per_page=100")
     matches = [pr for pr in prs if pr["merge_commit_sha"] == commit and pr["merged_at"]
                and not pr["draft"] and pr["base"]["ref"] == "main"
-               and pr["base"]["sha"] == base and pr["head"]["sha"] == head
+               and pr["base"]["sha"] == base and SHA.fullmatch(pr["head"]["sha"])
+               and (len(parents) == 2 or pr["head"]["sha"] == parents[2])
                and pr["base"]["repo"]["full_name"] == repo and pr["head"]["repo"]["full_name"] == repo]
     if len(matches) != 1:
         return False
     pr = matches[0]
+    head = pr["head"]["sha"]
     runs = query(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=10")
     for run in runs["workflow_runs"][:3]:
         if not (run["head_sha"] == head and run["event"] == "pull_request"
@@ -222,9 +228,16 @@ def verified_pr_merge(repo, commit, query=gh, read_log=read_proof_log):
                                                "Checkout tested PR merge commit", "Record tested PR tree"})
         if not full_jobs_passed(jobs) or gate is None:
             continue
-        if proof_matches(read_log(repo, gate["id"]), repo, run, pr, base, head, tree):
-            print(f"Reusing exact PR tree validation from run {run['id']} on {tree}")
-            return True
+        synthetic = proof_matches(read_log(repo, gate["id"]), repo, run, pr, base, head, tree)
+        if synthetic:
+            # Confirm the proven synthetic commit still exists with the stated
+            # tree and exactly the same base/head parents. A squash merge can
+            # have a different commit ID but the identical validated tree.
+            tested = query(f"repos/{repo}/git/commits/{synthetic}")
+            if (tested["sha"] == synthetic and tested["tree"]["sha"] == tree
+                    and [parent["sha"] for parent in tested["parents"]] == [base, head]):
+                print(f"Reusing exact PR tree validation from run {run['id']} on {tree}")
+                return True
     return False
 
 

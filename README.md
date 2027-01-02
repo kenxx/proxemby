@@ -452,10 +452,11 @@ when its complete diff is limited to a synchronized version increase,
 consumed changesets and an appended changelog entry. A version-only main
 push also needs successful full validation on its exact first parent; otherwise
 it runs full CI. An ordinary same-repository merge can reuse the successful
-full PR validation only if the actual merged tree and both parents match the
-synthetic merge tree recorded by that PR run's CI Gate. Script, workflow,
-dependency, unknown input, fork, squash/rebase or missing proof changes run
-full CI. A validated main merge can provide inherited proof for the next
+full PR validation only if the actual merged tree, main parent and PR head
+match the synthetic merge tree recorded by that PR run's CI Gate and
+confirmed by GitHub's Git commit API. This supports merge-commit and squash
+merges. Script, workflow, dependency, unknown input, fork, multi-commit
+rebase or missing proof changes run full CI. A validated main merge can provide inherited proof for the next
 version bump. Require the `CI Gate` status check if protecting `main`.
 
 Only a successful main CI Gate runs Changesets, which opens or updates a

@@ -148,7 +148,7 @@ jobs:
             echo "Cannot prove this PR merge tree; main will run full CI"
             exit 0
           fi
-          PROOF_TREE="$(git rev-parse HEAD^{tree})" python3 -c '
+          PROOF_TREE="$(git rev-parse HEAD^{tree})" python3 -I -c '
           import json, os
           print("PROXEMBY_CI_TREE_V1 " + json.dumps({
               "repo": os.environ["GITHUB_REPOSITORY"],

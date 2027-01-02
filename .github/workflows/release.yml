@@ -29,6 +29,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CI_TOOLCHAIN_VERSION: "1.101.0"
+
 jobs:
   linux-amd64:
     name: Build linux/amd64
@@ -75,9 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           (
-            rustup toolchain install stable --profile minimal &&
-              rustup default stable &&
-              rustup target add x86_64-unknown-linux-musl
+            bash scripts/ci-rust.sh release
           ) &
           rust_pid=$!
           (

@@ -124,6 +124,17 @@ class MainValidationTests(unittest.TestCase):
         self.jobs[1]["conclusion"] = "skipped"
         self.assertFalse(self.check())
 
+    def test_newer_non_green_run_invalidates_old_main_success(self):
+        self.run["created_at"] = "2027-01-01T08:00:00Z"
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            with self.subTest(status=status):
+                newer = dict(self.run, id=124, created_at="2027-01-02T08:00:00Z",
+                             status=status, conclusion=conclusion)
+                def query(path):
+                    self.assertIn("workflows/ci.yml/runs", path)
+                    return {"workflow_runs": [self.run, newer]}
+                self.assertFalse(ci.full_main_validation("kenxx/proxemby", self.sha, query))
+
     def test_wrong_parent_branch_event_or_workflow_does_not_count(self):
         for key, value in (("head_sha", "b" * 40), ("head_branch", "other"), ("event", "pull_request"),
                            ("path", ".github/workflows/other.yml"), ("status", "in_progress"),
@@ -206,6 +217,21 @@ class TestedTreeProofTests(unittest.TestCase):
         self.assertTrue(self.check())
         self.parents = f"{self.commit} {self.base}".encode()
         self.assertTrue(self.check())  # squash merge, identical verified tree
+
+    def test_newer_non_green_run_invalidates_old_pr_success(self):
+        self.run["created_at"] = "2027-01-01T08:00:00Z"
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            with self.subTest(status=status):
+                newer = dict(self.run, id=124, created_at="2027-01-02T08:00:00Z",
+                             status=status, conclusion=conclusion)
+                def query(path):
+                    if "workflows/ci.yml/runs" in path:
+                        return {"workflow_runs": [self.run, newer]}
+                    self.assertIn("/pulls?", path)
+                    return self.query(path)
+                with mock.patch.object(ci, "git", side_effect=[self.parents, self.diff, self.tree.encode()]):
+                    self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, query,
+                                                          lambda repo, job: self.fail("Unexpected log read")))
 
     def test_mismatched_tree_parent_attempt_or_repo_rejected(self):
         for key, wrong in (("tree", "f" * 40), ("base", "f" * 40), ("head", "f" * 40),

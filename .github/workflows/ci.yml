@@ -18,6 +18,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CI_TOOLCHAIN_VERSION: "1.101.0"
 
 jobs:
   changes:
@@ -65,9 +66,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+        run: bash scripts/ci-rust.sh lint
 
       - name: Cache
         uses: Swatinem/rust-cache@v2
@@ -92,9 +91,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+        run: bash scripts/ci-rust.sh test
 
       - name: Cache
         uses: Swatinem/rust-cache@v2

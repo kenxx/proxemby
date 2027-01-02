@@ -133,6 +133,12 @@ def full_jobs_passed(jobs):
             and successful_job(jobs, "Test", {"Test"}) is not None)
 
 
+def latest_matching_run(runs, matching):
+    # A newer failed or pending run invalidates an older green result.
+    return max((run for run in runs if matching(run)),
+               key=lambda run: (run.get("created_at", ""), run["id"]), default=None)
+
+
 def attempt_jobs(repo, run, query):
     return query(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")["jobs"]
 
@@ -213,31 +219,31 @@ def verified_pr_merge(repo, commit, query=gh, read_log=read_proof_log):
     pr = matches[0]
     head = pr["head"]["sha"]
     runs = query(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=10")
-    for run in runs["workflow_runs"][:3]:
-        if not (run["head_sha"] == head and run["event"] == "pull_request"
-                and run["path"] == ".github/workflows/ci.yml" and run["status"] == "completed"
-                and run["conclusion"] == "success"
-                and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo):
-            continue
-        repo_id = run["repository"]["id"]
-        if (pr["base"]["repo"]["id"] != repo_id or pr["head"]["repo"]["id"] != repo_id
-                or run["head_repository"]["id"] != repo_id):
-            continue
-        jobs = attempt_jobs(repo, run, query)
-        gate = successful_job(jobs, "CI Gate", {"Require successful validation",
-                                               "Checkout tested PR merge commit", "Record tested PR tree"})
-        if not full_jobs_passed(jobs) or gate is None:
-            continue
-        synthetic = proof_matches(read_log(repo, gate["id"]), repo, run, pr, base, head, tree)
-        if synthetic:
-            # Confirm the proven synthetic commit still exists with the stated
-            # tree and exactly the same base/head parents. A squash merge can
-            # have a different commit ID but the identical validated tree.
-            tested = query(f"repos/{repo}/git/commits/{synthetic}")
-            if (tested["sha"] == synthetic and tested["tree"]["sha"] == tree
-                    and [parent["sha"] for parent in tested["parents"]] == [base, head]):
-                print(f"Reusing exact PR tree validation from run {run['id']} on {tree}")
-                return True
+    run = latest_matching_run(runs["workflow_runs"], lambda run:
+        run["head_sha"] == head and run["event"] == "pull_request"
+        and run["path"] == ".github/workflows/ci.yml"
+        and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo)
+    if not run or run["status"] != "completed" or run["conclusion"] != "success":
+        return False
+    repo_id = run["repository"]["id"]
+    if (pr["base"]["repo"]["id"] != repo_id or pr["head"]["repo"]["id"] != repo_id
+            or run["head_repository"]["id"] != repo_id):
+        return False
+    jobs = attempt_jobs(repo, run, query)
+    gate = successful_job(jobs, "CI Gate", {"Require successful validation",
+                                           "Checkout tested PR merge commit", "Record tested PR tree"})
+    if not full_jobs_passed(jobs) or gate is None:
+        return False
+    synthetic = proof_matches(read_log(repo, gate["id"]), repo, run, pr, base, head, tree)
+    if synthetic:
+        # Confirm the proven synthetic commit still exists with the stated
+        # tree and exactly the same base/head parents. A squash merge can
+        # have a different commit ID but the identical validated tree.
+        tested = query(f"repos/{repo}/git/commits/{synthetic}")
+        if (tested["sha"] == synthetic and tested["tree"]["sha"] == tree
+                and [parent["sha"] for parent in tested["parents"]] == [base, head]):
+            print(f"Reusing exact PR tree validation from run {run['id']} on {tree}")
+            return True
     return False
 
 
@@ -248,22 +254,23 @@ def full_main_validation(repo, commit, query=gh):
     revalidate the original PR proof rather than treating skipped jobs as tests.
     """
     runs = query(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={commit}&event=push&branch=main&per_page=100")
-    for run in runs["workflow_runs"][:3]:
-        if not (run["head_sha"] == commit and run["head_branch"] == "main"
-                and run["event"] == "push" and run["path"] == ".github/workflows/ci.yml"
-                and run["status"] == "completed" and run["conclusion"] == "success"):
-            continue
-        jobs = attempt_jobs(repo, run, query)
-        if full_jobs_passed(jobs):
-            print(f"Reusing full main CI run {run['id']} on {commit}")
-            return True
-        skipped = all(sum(job["name"] == name and job["conclusion"] == "skipped" for job in jobs) == 1
-                      for name in ("Lint", "Test"))
-        if (skipped and successful_job(jobs, "CI Gate", {"Require successful validation"}) is not None
-                and verified_pr_merge(repo, commit, query)):
-            print(f"Parent main run {run['id']} inherited exact PR tree validation")
-            return True
+    run = latest_matching_run(runs["workflow_runs"], lambda run:
+        run["head_sha"] == commit and run["head_branch"] == "main"
+        and run["event"] == "push" and run["path"] == ".github/workflows/ci.yml")
+    if not run or run["status"] != "completed" or run["conclusion"] != "success":
+        return False
+    jobs = attempt_jobs(repo, run, query)
+    if full_jobs_passed(jobs):
+        print(f"Reusing full main CI run {run['id']} on {commit}")
+        return True
+    skipped = all(sum(job["name"] == name and job["conclusion"] == "skipped" for job in jobs) == 1
+                  for name in ("Lint", "Test"))
+    if (skipped and successful_job(jobs, "CI Gate", {"Require successful validation"}) is not None
+            and verified_pr_merge(repo, commit, query)):
+        print(f"Parent main run {run['id']} inherited exact PR tree validation")
+        return True
     return False
+
 
 def classify():
     base = os.environ["BASE_SHA"]

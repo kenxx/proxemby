@@ -447,6 +447,9 @@ npx changeset
 ```
 
 CI runs formatting, Clippy, version consistency and tests on source changes.
+CI compilation and release builds pin Rust 1.101.0; update both workflow pins
+explicitly when upgrading Rust. The runner's preinstalled compiler is reused
+only when its version matches exactly.
 A generated Version PR is eligible for the lightweight metadata check only
 when its complete diff is limited to a synchronized version increase,
 consumed changesets and an appended changelog entry. A version-only main
@@ -456,7 +459,7 @@ full PR validation only if the actual merged tree, main parent and PR head
 match the synthetic merge tree recorded by that PR run's CI Gate and
 confirmed by GitHub's Git commit API. This supports merge-commit and squash
 merges. Script, workflow, dependency, unknown input, fork, multi-commit
-rebase or missing proof changes run full CI. A validated main merge can provide inherited proof for the next
+rebase, missing proof or a newer non-green validation run trigger full CI. A validated main merge can provide inherited proof for the next
 version bump. Require the `CI Gate` status check if protecting `main`.
 
 Only a successful main CI Gate runs Changesets, which opens or updates a

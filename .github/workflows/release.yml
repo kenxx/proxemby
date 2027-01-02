@@ -33,6 +33,7 @@ jobs:
   linux-amd64:
     name: Build linux/amd64
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     outputs:
@@ -69,14 +70,42 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "source=$source" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Rust
+      - name: Prepare Rust, musl and Alpine builder in parallel
         if: steps.plan.outputs.published == 'false'
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add x86_64-unknown-linux-musl
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          set -euo pipefail
+          (
+            rustup toolchain install stable --profile minimal &&
+              rustup default stable &&
+              rustup target add x86_64-unknown-linux-musl
+          ) &
+          rust_pid=$!
+          (
+            if ! command -v musl-gcc >/dev/null; then
+              sudo apt-get install -y --no-install-recommends musl-tools ||
+                { sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools; }
+            fi
+            command -v musl-gcc
+          ) &
+          musl_pid=$!
+          (
+            # Prepare the same Alpine 3.23 package tools while the Rust and musl
+            # toolchains initialize. The clean installation test still uses
+            # the original, unmodified Alpine base image.
+            docker pull alpine:3.23 &&
+              docker build --tag proxemby-apk-builder:ci - <<'DOCKERFILE'
+          FROM alpine:3.23
+          RUN apk add --no-cache alpine-sdk ca-certificates openrc
+          DOCKERFILE
+          ) &
+          alpine_pid=$!
+          # Collect every result rather than allowing a successful wait to
+          # mask another failed preparation task.
+          result=0
+          wait "$rust_pid" || result=1
+          wait "$musl_pid" || result=1
+          wait "$alpine_pid" || result=1
+          test "$result" -eq 0
 
       - name: Cache
         if: steps.plan.outputs.published == 'false'
@@ -114,8 +143,7 @@ jobs:
           docker run --rm \
             -v "$PWD:/work:ro" \
             -v "$PWD/dist/alpine:/out" \
-            alpine:3.23 sh -ec '
-              apk add --no-cache alpine-sdk ca-certificates openrc
+            proxemby-apk-builder:ci sh -ec '
               sh /work/scripts/package-apk.sh "$1" /work/dist/proxemby-linux-amd64/proxemby /out
             ' sh "$VERSION"
 

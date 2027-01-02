@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Decide whether the checked-out tree differs from its parent only by a release bump.
+"""Decide whether full CI is required or an exact prior validation can be reused.
 
-A PR's synthetic merge commit is compared to its actual base. A main push may
-reuse full validation only for its directly preceding, successfully tested
-main commit. Unknown diffs and API failures always fall back to full CI.
+A pure version bump needs metadata validation. For a main push, reuse is only
+allowed with trusted full validation of its direct parent (version bump) or
+an identical synthetic PR merge tree (ordinary source merge). Unknown diffs
+and API failures always fall back to full CI.
 """
 import json
 import os
@@ -112,28 +113,144 @@ def parse_diff(raw):
 
 
 def gh(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], timeout=15))
+    return json.loads(subprocess.check_output(["gh", "api", path], timeout=10))
+
+
+def successful_job(jobs, name, steps):
+    matches = [job for job in jobs if job["name"] == name]
+    if len(matches) != 1:
+        return None
+    job = matches[0]
+    if job["conclusion"] == "success" and steps <= {
+        step["name"] for step in job.get("steps", []) if step["conclusion"] == "success"
+    }:
+        return job
+    return None
+
+
+def full_jobs_passed(jobs):
+    return (successful_job(jobs, "Lint", {"Format", "Clippy"}) is not None
+            and successful_job(jobs, "Test", {"Test"}) is not None)
+
+
+def attempt_jobs(repo, run, query):
+    return query(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")["jobs"]
+
+
+def reusable_source_diff(changes):
+    """Only ordinary Rust source/tests and known docs/changeset paths.
+
+    Changes to workflow/helpers, build config, dependencies, executable modes,
+    symlinks, packaging or any other unknown input force full main CI.
+    """
+    if not changes:
+        return False
+    for old_mode, new_mode, status, path in changes:
+        if (old_mode, new_mode, status) not in {
+            ("100644", "100644", "M"), ("000000", "100644", "A"),
+            ("100644", "000000", "D"),
+        }:
+            return False
+        if (path.startswith(("src/", "tests/")) and path.endswith(".rs")
+                or path in {"README.md", "examples/proxemby.toml"}
+                or CHANGES.fullmatch(path) and path != ".changeset/README.md"):
+            continue
+        return False
+    return True
+
+
+def read_proof_log(repo, job_id):
+    return subprocess.check_output(
+        ["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"], timeout=10
+    ).decode("utf-8")
+
+
+def proof_matches(log, repo, run, pr, base, head, tree):
+    if len(log) > 2_000_000:
+        return False
+    # GitHub job logs prefix each output line with its UTC timestamp. The
+    # unique anchored marker excludes the echoed workflow command itself.
+    matches = re.findall(r"(?m)^(?:[0-9T:.\-]+Z )?PROXEMBY_CI_TREE_V1 (\{[^\r\n]+\})\r?$", log)
+    if len(matches) != 1:
+        return False
+    proof = unique_json(matches[0])
+    if not isinstance(proof, dict):
+        return False
+    merge = proof.get("merge", "")
+    return (isinstance(merge, str) and bool(SHA.fullmatch(merge)) and merge not in {base, head}
+            and proof == {"repo": repo, "run": run["id"], "attempt": run["run_attempt"],
+                          "pr": pr["number"], "base": base, "head": head, "merge": merge,
+                          "tree": tree})
+
+
+def verified_pr_merge(repo, commit, query=gh, read_log=read_proof_log):
+    """Reuse only a successful same-repo PR run on this exact merged tree."""
+    parents = git("rev-list", "--parents", "-n1", commit).decode().split()
+    if len(parents) != 3 or parents[0] != commit or not all(SHA.fullmatch(value) for value in parents):
+        return False
+    _, base, head = parents
+    changes = parse_diff(git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, commit))
+    if not reusable_source_diff(changes):
+        return False
+    tree = git("rev-parse", f"{commit}^{{tree}}").decode().strip()
+    if not SHA.fullmatch(tree):
+        return False
+    # Actions' pull_requests list can become empty after merge. Query the
+    # PR associated with the actual merge commit instead, and require the
+    # precise completed merge plus same-repository head/base.
+    prs = query(f"repos/{repo}/commits/{commit}/pulls?per_page=100")
+    matches = [pr for pr in prs if pr["merge_commit_sha"] == commit and pr["merged_at"]
+               and not pr["draft"] and pr["base"]["ref"] == "main"
+               and pr["base"]["sha"] == base and pr["head"]["sha"] == head
+               and pr["base"]["repo"]["full_name"] == repo and pr["head"]["repo"]["full_name"] == repo]
+    if len(matches) != 1:
+        return False
+    pr = matches[0]
+    runs = query(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=10")
+    for run in runs["workflow_runs"][:3]:
+        if not (run["head_sha"] == head and run["event"] == "pull_request"
+                and run["path"] == ".github/workflows/ci.yml" and run["status"] == "completed"
+                and run["conclusion"] == "success"
+                and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo):
+            continue
+        repo_id = run["repository"]["id"]
+        if (pr["base"]["repo"]["id"] != repo_id or pr["head"]["repo"]["id"] != repo_id
+                or run["head_repository"]["id"] != repo_id):
+            continue
+        jobs = attempt_jobs(repo, run, query)
+        gate = successful_job(jobs, "CI Gate", {"Require successful validation",
+                                               "Checkout tested PR merge commit", "Record tested PR tree"})
+        if not full_jobs_passed(jobs) or gate is None:
+            continue
+        if proof_matches(read_log(repo, gate["id"]), repo, run, pr, base, head, tree):
+            print(f"Reusing exact PR tree validation from run {run['id']} on {tree}")
+            return True
+    return False
 
 
 def full_main_validation(repo, commit, query=gh):
-    """A skipped job is not proof; require successful Lint and Test on this SHA."""
+    """Require a successful main run on this precise parent.
+
+    Full Lint/Test is direct proof. If main reused the PR's full validation,
+    revalidate the original PR proof rather than treating skipped jobs as tests.
+    """
     runs = query(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={commit}&event=push&branch=main&per_page=100")
-    for run in runs["workflow_runs"]:
+    for run in runs["workflow_runs"][:3]:
         if not (run["head_sha"] == commit and run["head_branch"] == "main"
                 and run["event"] == "push" and run["path"] == ".github/workflows/ci.yml"
                 and run["status"] == "completed" and run["conclusion"] == "success"):
             continue
-        response = query(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
-        jobs = response["jobs"]
-        required = {"Lint": {"Format", "Clippy"}, "Test": {"Test"}}
-        if all(sum(job["name"] == name and job["conclusion"] == "success"
-                   and names <= {step["name"] for step in job.get("steps", [])
-                                 if step["conclusion"] == "success"}
-                   for job in jobs) == 1 for name, names in required.items()):
+        jobs = attempt_jobs(repo, run, query)
+        if full_jobs_passed(jobs):
             print(f"Reusing full main CI run {run['id']} on {commit}")
             return True
+        skipped = all(sum(job["name"] == name and job["conclusion"] == "skipped" for job in jobs) == 1
+                      for name in ("Lint", "Test"))
+        if (skipped and successful_job(jobs, "CI Gate", {"Require successful validation"}) is not None
+                and verified_pr_merge(repo, commit, query)):
+            print(f"Parent main run {run['id']} inherited exact PR tree validation")
+            return True
     return False
-
 
 def classify():
     base = os.environ["BASE_SHA"]
@@ -143,9 +260,14 @@ def classify():
     require(SHA.fullmatch(head) and git("rev-parse", "HEAD^1").decode().strip() == base,
             "Base is not the first parent")
     changes = parse_diff(git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, head))
-    version_only(changes,
-                 lambda path: git("show", f"{base}:{path}").decode(),
-                 lambda path: git("show", f"{head}:{path}").decode())
+    try:
+        version_only(changes,
+                     lambda path: git("show", f"{base}:{path}").decode(),
+                     lambda path: git("show", f"{head}:{path}").decode())
+    except ValueError:
+        if event == "push" and reusable_source_diff(changes) and verified_pr_merge(os.environ["GITHUB_REPOSITORY"], head):
+            return
+        raise
     if event == "push":
         require(full_main_validation(os.environ["GITHUB_REPOSITORY"], base),
                 "Parent has no completed full main validation")
@@ -160,7 +282,7 @@ if __name__ == "__main__":
         print(f"Full CI required: {exc}", file=sys.stderr)
         full = "true"
     else:
-        print("Version-only change: run metadata validation")
+        print("Reusing validation: run metadata checks without repeated Lint/Test")
         full = "false"
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"full={full}\n")

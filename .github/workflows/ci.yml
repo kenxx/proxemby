@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -22,14 +23,17 @@ jobs:
   changes:
     name: Classify changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       full: ${{ steps.classify.outputs.full }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Test release change classification
@@ -48,6 +52,7 @@ jobs:
 
   lint:
     name: Lint
+    timeout-minutes: 10
     needs: changes
     # Unknown/failing classification must never suppress checks.
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.full != 'false') }}
@@ -55,6 +60,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Rust
         run: |
@@ -72,12 +80,16 @@ jobs:
 
   test:
     name: Test
+    timeout-minutes: 10
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.full != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Rust
         run: |
@@ -92,6 +104,7 @@ jobs:
 
   gate:
     name: CI Gate
+    timeout-minutes: 5
     needs: [changes, lint, test]
     if: always()
     runs-on: ubuntu-latest
@@ -110,6 +123,44 @@ jobs:
             false) test "$LINT" = skipped && test "$TEST" = skipped ;;
             *) echo "Missing classification" >&2; exit 1 ;;
           esac
+
+      # Only the successful full CI Gate may record this proof. The main
+      # classifier reads this exact job's logs (not PR-supplied artifacts).
+      - name: Checkout tested PR merge commit
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.full == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record tested PR tree
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && needs.changes.outputs.full == 'true'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # The first and second parents identify the exact synthetic merge.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ] ||
+             [ "$(git rev-parse HEAD^1)" != "$PR_BASE" ] ||
+             [ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]; then
+            echo "Cannot prove this PR merge tree; main will run full CI"
+            exit 0
+          fi
+          PROOF_TREE="$(git rev-parse HEAD^{tree})" python3 -c '
+          import json, os
+          print("PROXEMBY_CI_TREE_V1 " + json.dumps({
+              "repo": os.environ["GITHUB_REPOSITORY"],
+              "run": int(os.environ["GITHUB_RUN_ID"]),
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "pr": int(os.environ["PR_NUMBER"]),
+              "base": os.environ["PR_BASE"],
+              "head": os.environ["PR_HEAD"],
+              "merge": os.environ["GITHUB_SHA"],
+              "tree": os.environ["PROOF_TREE"],
+          }, separators=(",", ":")))
+          '
 
   changesets:
     name: Changesets

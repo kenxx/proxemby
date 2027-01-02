@@ -153,3 +153,102 @@ class ClassificationBaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci.classify()
             proof.assert_called_once_with("kenxx/proxemby", base)
+
+
+class TestedTreeProofTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = "kenxx/proxemby"
+        self.base, self.head, self.commit, self.synthetic, self.tree = [char * 40 for char in "abcde"]
+        repository = {"id": 1, "full_name": self.repo}
+        self.pr = {"number": 7, "merge_commit_sha": self.commit, "merged_at": "2027-01-02T08:00:00Z", "draft": False,
+                   "base": {"ref": "main", "sha": self.base, "repo": repository.copy()},
+                   "head": {"sha": self.head, "repo": repository.copy()}}
+        self.run = {"head_sha": self.head, "event": "pull_request", "path": ".github/workflows/ci.yml",
+                    "status": "completed", "conclusion": "success", "id": 123, "run_attempt": 2,
+                    "repository": repository, "head_repository": repository.copy(), "pull_requests": []}
+        self.jobs = [
+            {"id": 10, "name": "Lint", "conclusion": "success", "steps": [
+                {"name": "Format", "conclusion": "success"}, {"name": "Clippy", "conclusion": "success"}]},
+            {"id": 11, "name": "Test", "conclusion": "success", "steps": [{"name": "Test", "conclusion": "success"}]},
+            {"id": 12, "name": "CI Gate", "conclusion": "success", "steps": [
+                {"name": name, "conclusion": "success"} for name in ("Require successful validation",
+                    "Checkout tested PR merge commit", "Record tested PR tree")]},
+        ]
+        self.proof = {"repo": self.repo, "run": 123, "attempt": 2, "pr": 7, "base": self.base,
+                      "head": self.head, "merge": self.synthetic, "tree": self.tree}
+        self.diff = b":100644 100644 abc def M\0src/main.rs\0"
+        self.parents = f"{self.commit} {self.base} {self.head}".encode()
+
+    def log(self):
+        return "2027-01-02T08:00:00.123Z PROXEMBY_CI_TREE_V1 " + json.dumps(self.proof) + "\n"
+
+    def query(self, path):
+        if "/commits/" in path:
+            self.assertIn(f"/commits/{self.commit}/pulls", path)
+            return [self.pr]
+        if "workflows/ci.yml/runs" in path:
+            self.assertIn(self.head, path)
+            return {"workflow_runs": [self.run]}
+        self.assertIn("/runs/123/attempts/2/jobs", path)
+        return {"jobs": self.jobs}
+
+    def check(self):
+        with mock.patch.object(ci, "git", side_effect=[self.parents, self.diff, self.tree.encode()]):
+            return ci.verified_pr_merge(self.repo, self.commit, self.query,
+                                        lambda repo, job: self.log() if job == 12 and repo == self.repo else "")
+
+    def test_exact_synthetic_tree_reused(self):
+        self.assertTrue(self.check())
+
+    def test_mismatched_tree_parent_attempt_or_repo_rejected(self):
+        for key, wrong in (("tree", "f" * 40), ("base", "f" * 40), ("head", "f" * 40),
+                           ("attempt", 1), ("repo", "other/repo"), ("pr", 9), ("run", 999)):
+            with self.subTest(key=key):
+                old = self.proof[key]
+                self.proof[key] = wrong
+                self.assertFalse(self.check())
+                self.proof[key] = old
+
+    def test_fork_and_missing_proof_or_real_checks_rejected(self):
+        self.pr["draft"] = True
+        self.assertFalse(self.check())
+        self.pr["draft"] = False
+        self.pr["head"]["repo"]["full_name"] = "fork/proxemby"
+        self.assertFalse(self.check())
+        self.pr["head"]["repo"]["full_name"] = self.repo
+        self.run["head_repository"]["full_name"] = "fork/proxemby"
+        self.assertFalse(self.check())
+        self.run["head_repository"]["full_name"] = self.repo
+        self.jobs[1]["steps"][0]["conclusion"] = "skipped"
+        self.assertFalse(self.check())
+        self.jobs[1]["steps"][0]["conclusion"] = "success"
+        self.jobs[2]["steps"][-1]["conclusion"] = "skipped"
+        self.assertFalse(self.check())
+
+    def test_non_unique_or_echoed_log_marker_rejected(self):
+        log = self.log()
+        self.assertFalse(ci.proof_matches(log * 2, self.repo, self.run, self.pr, self.base, self.head, self.tree))
+        self.assertFalse(ci.proof_matches("echo '" + log, self.repo, self.run, self.pr, self.base, self.head, self.tree))
+
+    def test_sensitive_changes_or_non_merge_commit_do_not_query(self):
+        for path in (".github/workflows/ci.yml", "scripts/ci-changes.py", "Cargo.lock", ".cargo/config.toml",
+                     "packaging/Dockerfile.release", "tests/runner.sh"):
+            with self.subTest(path=path):
+                with mock.patch.object(ci, "git", side_effect=[self.parents, f":100644 100644 abc def M\0{path}\0".encode()]):
+                    self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, lambda _: self.fail("unexpected API call")))
+        with mock.patch.object(ci, "git", return_value=f"{self.commit} {self.base}".encode()):
+            self.assertFalse(ci.verified_pr_merge(self.repo, self.commit, lambda _: self.fail("unexpected API call")))
+
+    def test_parent_main_can_inherit_validated_pr_tree(self):
+        run = {"head_sha": self.commit, "head_branch": "main", "event": "push", "path": ".github/workflows/ci.yml",
+               "status": "completed", "conclusion": "success", "run_attempt": 1, "id": 88}
+        jobs = [{"name": name, "conclusion": "skipped"} for name in ("Lint", "Test")]
+        jobs += [{"name": "CI Gate", "conclusion": "success",
+                  "steps": [{"name": "Require successful validation", "conclusion": "success"}]}]
+        def query(path):
+            return {"workflow_runs": [run]} if "workflows/ci.yml/runs" in path else {"jobs": jobs}
+        with mock.patch.object(ci, "verified_pr_merge", return_value=True) as proof:
+            self.assertTrue(ci.full_main_validation(self.repo, self.commit, query))
+            proof.assert_called_once_with(self.repo, self.commit, query)
+        with mock.patch.object(ci, "verified_pr_merge", return_value=False):
+            self.assertFalse(ci.full_main_validation(self.repo, self.commit, query))

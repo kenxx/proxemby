@@ -1,6 +1,4 @@
-mod common;
-
-use common::*;
+use crate::common::*;
 use http::StatusCode;
 use proxemby::logging::Level;
 use proxemby::util::IpPrefix;
@@ -52,6 +50,18 @@ async fn rewrites_playback_info_and_proxies_allowed_resource() {
     };
     let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), quiet()).await;
 
+    // Before PlaybackInfo has registered this resource host, deny its
+    // URL without forwarding either to the media server or to the upstream.
+    for scheme in ["http", "https"] {
+        let unregistered = format!("/_proxy/{scheme}/{}/movie.mp4", host_of(&resource));
+        assert_eq!(
+            get(proxy, "proxemby", &unregistered, &[]).await.status,
+            StatusCode::FORBIDDEN,
+            "{scheme}"
+        );
+    }
+    assert!(seen.values().is_empty(), "{:?}", seen.values());
+
     let resp = get(
         proxy,
         "proxemby",
@@ -84,36 +94,6 @@ async fn rewrites_playback_info_and_proxies_allowed_resource() {
     assert!(seen.contains(&"accept-encoding=".to_owned()), "{seen:?}");
     assert!(seen.contains(&"range=bytes=0-10".to_owned()), "{seen:?}");
     assert!(seen.contains(&"query=token=abc".to_owned()), "{seen:?}");
-}
-
-#[tokio::test]
-async fn rejects_oversized_playback_info() {
-    let upstream = spawn_upstream(handler(|_| async {
-        json(r#"{"Path":"https://vod.us.emby.com/movie.mp4","Padding":"too large"}"#)
-    }))
-    .await;
-    let mut cfg = test_config(&upstream, "http://proxemby");
-    cfg.playbackinfo_max_bytes = 16;
-    let proxy = spawn_proxy(&cfg, quiet()).await;
-    let resp = get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[]).await;
-    assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
-}
-
-#[tokio::test]
-async fn rejects_unknown_resource_host() {
-    let proxy = spawn_proxy(
-        &test_config("https://us.emby.com", "http://proxemby"),
-        quiet(),
-    )
-    .await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/_proxy/https/vod.us.emby.com/movie.mp4",
-        &[],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -192,17 +172,6 @@ async fn routes_by_host() {
 }
 
 #[tokio::test]
-async fn returns_not_found_for_unknown_host() {
-    let proxy = spawn_proxy(
-        &test_config("https://us.emby.com", "http://proxemby"),
-        quiet(),
-    )
-    .await;
-    let resp = get(proxy, "unknown.example.com", "/emby/System/Info", &[]).await;
-    assert_eq!(resp.status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
 async fn keeps_resource_registry_per_route() {
     let resource = spawn_upstream(handler(|_| async { text("movie") })).await;
     let one = {
@@ -233,7 +202,7 @@ async fn keeps_resource_registry_per_route() {
 }
 
 #[tokio::test]
-async fn forwards_normal_requests_to_upstream() {
+async fn forwards_normal_requests_and_redacts_debug_logs() {
     let seen = Recorder::default();
     let upstream = {
         let seen = seen.clone();
@@ -254,22 +223,24 @@ async fn forwards_normal_requests_to_upstream() {
         }))
         .await
     };
-    let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), quiet()).await;
+    let (logger, logs) = test_logger(Level::Debug);
+    let (proxy, server) = spawn_server(&test_config(&upstream, "http://proxemby"), logger).await;
+    assert!(server.stats().is_none());
     let resp = get(
         proxy,
         "proxemby",
-        "/emby/System/Info?api_key=secret",
+        "/emby/System/Info?api_key=secret&token=abc&device=ios",
         &[
             ("connection", "X-Forwarded-Host"),
             ("x-forwarded-for", "spoofed"),
         ],
     )
     .await;
-    assert_eq!(resp.body, "ok");
+    assert_eq!((resp.status, resp.body.as_str()), (StatusCode::OK, "ok"));
     let seen = seen.values();
     for want in [
         "path=/emby/System/Info".to_owned(),
-        "query=api_key=secret".to_owned(),
+        "query=api_key=secret&token=abc&device=ios".to_owned(),
         format!("host={}", host_of(&upstream)),
         "xfh=proxemby".to_owned(),
         "xff=127.0.0.1".to_owned(),
@@ -277,6 +248,24 @@ async fn forwards_normal_requests_to_upstream() {
     ] {
         assert!(seen.contains(&want), "missing {want} in {seen:?}");
     }
+
+    let text = logs.wait_for("request completed").await;
+    for want in [
+        r#"level=DEBUG msg="request completed""#.to_owned(),
+        "method=GET".to_owned(),
+        "api_key=redacted".to_owned(),
+        "token=redacted".to_owned(),
+        "device=ios".to_owned(),
+        "status=200".to_owned(),
+        "bytes=2".to_owned(),
+        format!("target=upstream:{upstream}"),
+    ] {
+        assert!(text.contains(&want), "log {text:?} missing {want:?}");
+    }
+    assert!(
+        !text.contains("secret") && !text.contains("token=abc"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -325,7 +314,7 @@ fn prefixes(values: &[&str]) -> Vec<IpPrefix> {
 }
 
 #[tokio::test]
-async fn client_ip_allowlist() {
+async fn socket_client_ip_allowlist() {
     let upstream = spawn_upstream(handler(|_| async { text("ok") })).await;
 
     let mut cfg = test_config(&upstream, "http://proxemby");
@@ -345,51 +334,6 @@ async fn client_ip_allowlist() {
             .await
             .status,
         StatusCode::FORBIDDEN
-    );
-
-    cfg.allowed_clients = prefixes(&["203.0.113.10"]);
-    cfg.trust_proxy_headers = true;
-    let proxy = spawn_proxy(&cfg, quiet()).await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info",
-        &[("x-forwarded-for", "203.0.113.10, 127.0.0.1")],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn debug_logs_sanitized_request() {
-    let upstream = spawn_upstream(handler(|_| async { text("ok") })).await;
-    let (logger, logs) = test_logger(Level::Debug);
-    let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), logger).await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info?api_key=secret&token=abc&device=ios",
-        &[],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::OK);
-
-    let text = logs.wait_for("request completed").await;
-    for want in [
-        r#"level=DEBUG msg="request completed""#.to_owned(),
-        "method=GET".to_owned(),
-        "api_key=redacted".to_owned(),
-        "token=redacted".to_owned(),
-        "device=ios".to_owned(),
-        "status=200".to_owned(),
-        "bytes=2".to_owned(),
-        format!("target=upstream:{upstream}"),
-    ] {
-        assert!(text.contains(&want), "log {text:?} missing {want:?}");
-    }
-    assert!(
-        !text.contains("secret") && !text.contains("token=abc"),
-        "{text}"
     );
 }
 
@@ -431,7 +375,7 @@ async fn debug_logs_playback_info_rewrite() {
 }
 
 #[tokio::test]
-async fn logs_rule_decisions() {
+async fn trusted_client_ip_and_resource_decisions() {
     let resource = spawn_upstream(handler(|_| async { text("movie") })).await;
     let upstream = {
         let resource = resource.clone();
@@ -447,29 +391,52 @@ async fn logs_rule_decisions() {
     cfg.trust_proxy_headers = true;
     let proxy = spawn_proxy(&cfg, logger).await;
 
-    let allowed = [("x-forwarded-for", "203.0.113.10")];
-    get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &allowed).await;
-    get(
-        proxy,
-        "proxemby",
-        &format!("/_proxy/http/{}/movie.mp4", host_of(&resource)),
-        &allowed,
-    )
-    .await;
-    get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info",
-        &[("x-forwarded-for", "198.51.100.20")],
-    )
-    .await;
-    get(
-        proxy,
-        "proxemby",
-        "/_proxy/https/blocked.example.com/movie.mp4",
-        &allowed,
-    )
-    .await;
+    let allowed = [("x-forwarded-for", "203.0.113.10, 127.0.0.1")];
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/System/Info", &allowed)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &allowed)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            &format!("/_proxy/http/{}/movie.mp4", host_of(&resource)),
+            &allowed,
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            "/emby/System/Info",
+            &[("x-forwarded-for", "198.51.100.20")],
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            "/_proxy/https/blocked.example.com/movie.mp4",
+            &allowed,
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
 
     let text = logs.text();
     for want in [
@@ -502,8 +469,18 @@ async fn logs_rejected_playback_info_route_miss_and_hide_client() {
     cfg.hide_client = true;
     let proxy = spawn_proxy(&cfg, logger).await;
 
-    get(proxy, "unknown.example.com", "/emby/System/Info", &[]).await;
-    get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[]).await;
+    assert_eq!(
+        get(proxy, "unknown.example.com", "/emby/System/Info", &[])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[])
+            .await
+            .status,
+        StatusCode::BAD_GATEWAY
+    );
 
     let text = logs.text();
     for want in [

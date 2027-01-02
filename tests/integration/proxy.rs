@@ -1,6 +1,4 @@
-mod common;
-
-use common::*;
+use crate::common::*;
 use http::StatusCode;
 use proxemby::logging::Level;
 use proxemby::util::IpPrefix;
@@ -52,6 +50,15 @@ async fn rewrites_playback_info_and_proxies_allowed_resource() {
     };
     let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), quiet()).await;
 
+    // Before PlaybackInfo has registered this resource host, deny its
+    // URL without forwarding either to the media server or to the upstream.
+    let unregistered = format!("/_proxy/http/{}/movie.mp4", host_of(&resource));
+    assert_eq!(
+        get(proxy, "proxemby", &unregistered, &[]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(seen.values().is_empty(), "{:?}", seen.values());
+
     let resp = get(
         proxy,
         "proxemby",
@@ -84,36 +91,6 @@ async fn rewrites_playback_info_and_proxies_allowed_resource() {
     assert!(seen.contains(&"accept-encoding=".to_owned()), "{seen:?}");
     assert!(seen.contains(&"range=bytes=0-10".to_owned()), "{seen:?}");
     assert!(seen.contains(&"query=token=abc".to_owned()), "{seen:?}");
-}
-
-#[tokio::test]
-async fn rejects_oversized_playback_info() {
-    let upstream = spawn_upstream(handler(|_| async {
-        json(r#"{"Path":"https://vod.us.emby.com/movie.mp4","Padding":"too large"}"#)
-    }))
-    .await;
-    let mut cfg = test_config(&upstream, "http://proxemby");
-    cfg.playbackinfo_max_bytes = 16;
-    let proxy = spawn_proxy(&cfg, quiet()).await;
-    let resp = get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[]).await;
-    assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
-}
-
-#[tokio::test]
-async fn rejects_unknown_resource_host() {
-    let proxy = spawn_proxy(
-        &test_config("https://us.emby.com", "http://proxemby"),
-        quiet(),
-    )
-    .await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/_proxy/https/vod.us.emby.com/movie.mp4",
-        &[],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -189,17 +166,6 @@ async fn routes_by_host() {
             "{host}"
         );
     }
-}
-
-#[tokio::test]
-async fn returns_not_found_for_unknown_host() {
-    let proxy = spawn_proxy(
-        &test_config("https://us.emby.com", "http://proxemby"),
-        quiet(),
-    )
-    .await;
-    let resp = get(proxy, "unknown.example.com", "/emby/System/Info", &[]).await;
-    assert_eq!(resp.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -502,8 +468,18 @@ async fn logs_rejected_playback_info_route_miss_and_hide_client() {
     cfg.hide_client = true;
     let proxy = spawn_proxy(&cfg, logger).await;
 
-    get(proxy, "unknown.example.com", "/emby/System/Info", &[]).await;
-    get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[]).await;
+    assert_eq!(
+        get(proxy, "unknown.example.com", "/emby/System/Info", &[])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &[])
+            .await
+            .status,
+        StatusCode::BAD_GATEWAY
+    );
 
     let text = logs.text();
     for want in [

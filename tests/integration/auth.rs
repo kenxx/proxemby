@@ -1,8 +1,6 @@
-mod common;
-
 use std::net::SocketAddr;
 
-use common::*;
+use crate::common::{self, *};
 use http::StatusCode;
 use http_body_util::BodyExt;
 

@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::Write;

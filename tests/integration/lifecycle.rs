@@ -1,8 +1,6 @@
-mod common;
-
 use std::time::{Duration, Instant};
 
-use common::*;
+use crate::common::*;
 use http::StatusCode;
 use proxemby::logging::Logger;
 use proxemby::server::{self, Server, Shutdown};

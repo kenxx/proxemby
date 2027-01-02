@@ -446,9 +446,25 @@ npm ci
 npx changeset
 ```
 
-CI runs formatting, Clippy, version consistency and tests for pull requests and
-main pushes. Only a successful main CI runs Changesets, which opens or updates
-a versioned release pull request (for example, `chore: release v0.6.0`).
-Merging that pull request tags the version and compiles one static musl binary
-for the tarball, Debian package, Alpine APK (including a clean install test)
-and Docker image. No release packages are built during ordinary CI.
+CI runs formatting, Clippy, version consistency and tests on source changes.
+A generated Version PR is eligible for the lightweight metadata check only
+when its complete diff is limited to a synchronized version increase,
+consumed changesets and an appended changelog entry. A version-only main
+push also needs successful full CI on its exact first parent; otherwise it
+runs full CI. Require the `CI Gate` status check if protecting `main`.
+
+Only a successful main CI Gate runs Changesets, which opens or updates a
+versioned release pull request (for example, `chore: release v0.6.0`).
+Merging it tags the exact validated commit and compiles one static musl
+binary for the tarball, Debian package, Alpine APK (including a clean install
+test) and Docker image. No release packages are built during ordinary CI.
+
+The release build passes checksummed artifacts to the publishing job. It
+uploads and verifies assets in a draft before publishing the versioned
+Docker image; the GitHub Release becomes public only after both are ready.
+`latest` is promoted only for the current newest stable GitHub Release.
+If publication fails, re-run the failed job(s) to reuse the existing build
+artifact (retained for 14 days). A complete re-run may rebuild a missing
+artifact, but never moves an existing tag or overwrites published assets.
+The Release workflow can also be dispatched for an existing release tag;
+new manual releases run their own tests before packaging.

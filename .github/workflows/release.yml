@@ -4,12 +4,27 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to retry, for example v1.2.3.
+        required: true
+        type: string
   workflow_call:
     inputs:
       tag:
-        description: Release tag, for example v1.2.3.
         required: true
         type: string
+      source-sha:
+        description: Exact main commit that passed CI.
+        required: true
+        type: string
+
+# Serialize release mutation, including manually retried older tags.
+concurrency:
+  group: publish-proxemby
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -18,20 +33,44 @@ jobs:
   linux-amd64:
     name: Build linux/amd64
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      source: ${{ steps.plan.outputs.source }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.source-sha || inputs.tag || github.ref }}
           persist-credentials: false
 
+      - name: Verify release source
+        id: plan
+        env:
+          EXPECTED_SOURCE: ${{ inputs.source-sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          test "$TAG" = "v$version"
+          source="$(git rev-parse HEAD)"
+          test "$(python3 scripts/release-state.py tag-commit "$TAG")" = "$source"
+          if [ -n "$EXPECTED_SOURCE" ]; then
+            test "$EXPECTED_SOURCE" = "$source"
+            test "$GITHUB_EVENT_NAME" = push
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+          node scripts/sync-version.mjs --check
+          state="$(python3 scripts/release-state.py state "$TAG")"
+          echo "published=$([ "$state" = published ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust
+        if: steps.plan.outputs.published == 'false'
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -40,28 +79,19 @@ jobs:
           sudo apt-get install -y musl-tools
 
       - name: Cache
+        if: steps.plan.outputs.published == 'false'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-musl
 
-      # Main pushes have already passed CI before calling Changesets.
-      # A manually pushed tag must still pass its own tests.
+      # Changesets calls this after the main CI Gate. A manual tag or dispatch
+      # must validate its own source before publishing anything.
       - name: Test manual tag
-        if: inputs.tag == ''
+        if: steps.plan.outputs.published == 'false' && inputs.source-sha == ''
         run: cargo test --locked
 
-      - name: Set version
-        id: version
-        run: |
-          version="${TAG#v}"
-          if [ "$TAG" != "v$(node -p 'require("./package.json").version')" ]; then
-            echo "release tag does not match package version" >&2
-            exit 1
-          fi
-          node scripts/sync-version.mjs --check
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - name: Build binary
+        if: steps.plan.outputs.published == 'false'
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl
           mkdir -p dist/proxemby-linux-amd64
@@ -70,13 +100,15 @@ jobs:
           tar -C dist -czf dist/proxemby-linux-amd64.tar.gz proxemby-linux-amd64
 
       - name: Build Debian package
+        if: steps.plan.outputs.published == 'false'
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
         run: ./scripts/package-deb.sh "$VERSION"
 
       - name: Build Alpine package
+        if: steps.plan.outputs.published == 'false'
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
           mkdir -p dist/alpine
           docker run --rm \
@@ -88,46 +120,58 @@ jobs:
             ' sh "$VERSION"
 
       - name: Install in clean Alpine 3.23
+        if: steps.plan.outputs.published == 'false'
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
           docker run --rm \
             -v "$PWD/dist/alpine:/packages:ro" \
             -v "$PWD/scripts/test-apk.sh:/test-apk.sh:ro" \
             alpine:3.23 sh /test-apk.sh "$VERSION" /packages
 
-      - name: Release notes
+      - name: Record release inputs
+        if: steps.plan.outputs.published == 'false'
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          SOURCE: ${{ steps.plan.outputs.source }}
         run: |
+          set -euo pipefail
           {
             echo "## proxemby $TAG"
             echo
-            if [ -f CHANGELOG.md ]; then
-              awk -v v="$VERSION" '$0 == "## " v {found=1; next} found && /^## / {exit} found' CHANGELOG.md
-            fi
+            awk -v v="$VERSION" '$0 == "## " v {found=1; next} found && /^## / {exit} found' CHANGELOG.md
           } > dist/release-notes.md
+          printf '%s\n' "$SOURCE" > dist/source.sha
+          cd dist
+          sha256sum "proxemby-linux-amd64.tar.gz" "proxemby_${VERSION}_amd64.deb" \
+            "alpine/proxemby-$VERSION-r0.apk" "alpine/proxemby-$VERSION-r0.apk.sha256" \
+            release-notes.md source.sha > SHA256SUMS
 
-      - name: Upload release asset
-        uses: softprops/action-gh-release@v2
+      - name: Retain validated release artifacts
+        if: steps.plan.outputs.published == 'false'
+        uses: actions/upload-artifact@v7.0.2
         with:
-          tag_name: ${{ env.TAG }}
-          name: proxemby ${{ env.TAG }}
-          body_path: dist/release-notes.md
-          generate_release_notes: true
-          files: |
+          name: proxemby-release-${{ steps.plan.outputs.tag }}
+          path: |
             dist/proxemby-linux-amd64.tar.gz
-            dist/proxemby_${{ steps.version.outputs.version }}_amd64.deb
-            dist/alpine/proxemby-${{ steps.version.outputs.version }}-r0.apk
-            dist/alpine/proxemby-${{ steps.version.outputs.version }}-r0.apk.sha256
-          fail_on_unmatched_files: true
+            dist/proxemby_${{ steps.plan.outputs.version }}_amd64.deb
+            dist/alpine/proxemby-${{ steps.plan.outputs.version }}-r0.apk
+            dist/alpine/proxemby-${{ steps.plan.outputs.version }}-r0.apk.sha256
+            dist/release-notes.md
+            dist/source.sha
+            dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+          compression-level: 0
 
-  docker:
-    name: Build and publish Docker image
+  publish:
+    name: Publish release
     needs: linux-amd64
     permissions:
-      contents: read
+      contents: write
       packages: write
     uses: ./.github/workflows/docker.yml
     with:
-      tag: ${{ inputs.tag || github.ref_name }}
+      tag: ${{ needs.linux-amd64.outputs.tag }}
+      source-sha: ${{ needs.linux-amd64.outputs.source }}

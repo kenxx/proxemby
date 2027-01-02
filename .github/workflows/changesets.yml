@@ -4,8 +4,9 @@ on:
   workflow_call:
 
 concurrency:
-  group: changesets-${{ github.ref }}
+  group: changesets-main
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -19,6 +20,7 @@ jobs:
       pull-requests: write
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      source: ${{ steps.tag.outputs.source }}
 
     steps:
       - name: Checkout
@@ -26,48 +28,90 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The generated Version PR consumes the changesets. Avoid installing npm
+      # dependencies just to rediscover an empty queue. Unknown files use the
+      # regular Changesets CLI rather than guessing their meaning.
+      - name: Check pending changesets
+        id: pending
+        run: |
+          set -euo pipefail
+          files="$(git ls-files .changeset | LC_ALL=C sort)"
+          if [ "$files" = "$(printf '.changeset/README.md\n.changeset/config.json')" ]; then
+            echo "pending=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Guard stale version PR updates
+        id: current
+        if: steps.pending.outputs.pending == 'true'
+        run: |
+          set -euo pipefail
+          current="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [ "$current" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping stale main commit; its successor will plan the Version PR"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Node
+        if: steps.current.outputs.current == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        if: steps.current.outputs.current == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Determine next version
         id: version
+        if: steps.current.outputs.current == 'true'
         run: |
           npm exec -- changeset status --output "$RUNNER_TEMP/release-plan.json"
           version="$(node -e 'const plan = require(process.argv[1]); const pkg = require("./package.json"); console.log(plan.releases.find(r => r.name === pkg.name)?.newVersion || pkg.version)' "$RUNNER_TEMP/release-plan.json")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # With pending changesets, open or update the release pull request.
       - name: Release pull request
         id: changesets
+        if: steps.current.outputs.current == 'true'
         uses: changesets/action@v2.1.2
         with:
           version-script: npm run version
           commit-message: "chore: release v${{ steps.version.outputs.version }}"
           pr-title: "chore: release v${{ steps.version.outputs.version }}"
 
-      # Without pending changesets (the release pull request was merged),
-      # tag the version in package.json if it is not tagged yet.
-      - name: Tag release
+      - name: Tag release or resume an incomplete release
         id: tag
-        if: steps.changesets.outputs.has-changesets == 'false'
+        if: steps.pending.outputs.pending == 'false' || steps.changesets.outputs.has-changesets == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v$(node -p "require('./package.json').version")"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
-            echo "$tag already exists"
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          tag="v$version"
+          node scripts/sync-version.mjs --check
+          grep -Fx "## $version" CHANGELOG.md
+          state="$(python3 scripts/release-state.py state "$tag")"
+          if [ "$state" = published ]; then
+            echo "$tag is already published"
             exit 0
           fi
-          git tag "$tag"
-          git push origin "refs/tags/$tag"
+          existing="$(python3 scripts/release-state.py tag-commit "$tag")"
+          if [ -z "$existing" ]; then
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          elif [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "$tag is reserved for $existing; rerun the original release or dispatch that tag" >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "source=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
-  # Tags pushed with GITHUB_TOKEN do not trigger other workflows, so the
-  # release workflows are called directly.
+  # Tags pushed with GITHUB_TOKEN do not trigger other workflows. Call the
+  # release workflow directly, pinned to this validated main commit.
   release:
     name: Release
     needs: changesets
@@ -78,3 +122,4 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.changesets.outputs.tag }}
+      source-sha: ${{ needs.changesets.outputs.source }}

@@ -52,11 +52,14 @@ async fn rewrites_playback_info_and_proxies_allowed_resource() {
 
     // Before PlaybackInfo has registered this resource host, deny its
     // URL without forwarding either to the media server or to the upstream.
-    let unregistered = format!("/_proxy/http/{}/movie.mp4", host_of(&resource));
-    assert_eq!(
-        get(proxy, "proxemby", &unregistered, &[]).await.status,
-        StatusCode::FORBIDDEN
-    );
+    for scheme in ["http", "https"] {
+        let unregistered = format!("/_proxy/{scheme}/{}/movie.mp4", host_of(&resource));
+        assert_eq!(
+            get(proxy, "proxemby", &unregistered, &[]).await.status,
+            StatusCode::FORBIDDEN,
+            "{scheme}"
+        );
+    }
     assert!(seen.values().is_empty(), "{:?}", seen.values());
 
     let resp = get(

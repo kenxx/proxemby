@@ -202,7 +202,7 @@ async fn keeps_resource_registry_per_route() {
 }
 
 #[tokio::test]
-async fn forwards_normal_requests_to_upstream() {
+async fn forwards_normal_requests_and_redacts_debug_logs() {
     let seen = Recorder::default();
     let upstream = {
         let seen = seen.clone();
@@ -223,22 +223,24 @@ async fn forwards_normal_requests_to_upstream() {
         }))
         .await
     };
-    let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), quiet()).await;
+    let (logger, logs) = test_logger(Level::Debug);
+    let (proxy, server) = spawn_server(&test_config(&upstream, "http://proxemby"), logger).await;
+    assert!(server.stats().is_none());
     let resp = get(
         proxy,
         "proxemby",
-        "/emby/System/Info?api_key=secret",
+        "/emby/System/Info?api_key=secret&token=abc&device=ios",
         &[
             ("connection", "X-Forwarded-Host"),
             ("x-forwarded-for", "spoofed"),
         ],
     )
     .await;
-    assert_eq!(resp.body, "ok");
+    assert_eq!((resp.status, resp.body.as_str()), (StatusCode::OK, "ok"));
     let seen = seen.values();
     for want in [
         "path=/emby/System/Info".to_owned(),
-        "query=api_key=secret".to_owned(),
+        "query=api_key=secret&token=abc&device=ios".to_owned(),
         format!("host={}", host_of(&upstream)),
         "xfh=proxemby".to_owned(),
         "xff=127.0.0.1".to_owned(),
@@ -246,6 +248,24 @@ async fn forwards_normal_requests_to_upstream() {
     ] {
         assert!(seen.contains(&want), "missing {want} in {seen:?}");
     }
+
+    let text = logs.wait_for("request completed").await;
+    for want in [
+        r#"level=DEBUG msg="request completed""#.to_owned(),
+        "method=GET".to_owned(),
+        "api_key=redacted".to_owned(),
+        "token=redacted".to_owned(),
+        "device=ios".to_owned(),
+        "status=200".to_owned(),
+        "bytes=2".to_owned(),
+        format!("target=upstream:{upstream}"),
+    ] {
+        assert!(text.contains(&want), "log {text:?} missing {want:?}");
+    }
+    assert!(
+        !text.contains("secret") && !text.contains("token=abc"),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -294,7 +314,7 @@ fn prefixes(values: &[&str]) -> Vec<IpPrefix> {
 }
 
 #[tokio::test]
-async fn client_ip_allowlist() {
+async fn socket_client_ip_allowlist() {
     let upstream = spawn_upstream(handler(|_| async { text("ok") })).await;
 
     let mut cfg = test_config(&upstream, "http://proxemby");
@@ -314,51 +334,6 @@ async fn client_ip_allowlist() {
             .await
             .status,
         StatusCode::FORBIDDEN
-    );
-
-    cfg.allowed_clients = prefixes(&["203.0.113.10"]);
-    cfg.trust_proxy_headers = true;
-    let proxy = spawn_proxy(&cfg, quiet()).await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info",
-        &[("x-forwarded-for", "203.0.113.10, 127.0.0.1")],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn debug_logs_sanitized_request() {
-    let upstream = spawn_upstream(handler(|_| async { text("ok") })).await;
-    let (logger, logs) = test_logger(Level::Debug);
-    let proxy = spawn_proxy(&test_config(&upstream, "http://proxemby"), logger).await;
-    let resp = get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info?api_key=secret&token=abc&device=ios",
-        &[],
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::OK);
-
-    let text = logs.wait_for("request completed").await;
-    for want in [
-        r#"level=DEBUG msg="request completed""#.to_owned(),
-        "method=GET".to_owned(),
-        "api_key=redacted".to_owned(),
-        "token=redacted".to_owned(),
-        "device=ios".to_owned(),
-        "status=200".to_owned(),
-        "bytes=2".to_owned(),
-        format!("target=upstream:{upstream}"),
-    ] {
-        assert!(text.contains(&want), "log {text:?} missing {want:?}");
-    }
-    assert!(
-        !text.contains("secret") && !text.contains("token=abc"),
-        "{text}"
     );
 }
 
@@ -400,7 +375,7 @@ async fn debug_logs_playback_info_rewrite() {
 }
 
 #[tokio::test]
-async fn logs_rule_decisions() {
+async fn trusted_client_ip_and_resource_decisions() {
     let resource = spawn_upstream(handler(|_| async { text("movie") })).await;
     let upstream = {
         let resource = resource.clone();
@@ -416,29 +391,52 @@ async fn logs_rule_decisions() {
     cfg.trust_proxy_headers = true;
     let proxy = spawn_proxy(&cfg, logger).await;
 
-    let allowed = [("x-forwarded-for", "203.0.113.10")];
-    get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &allowed).await;
-    get(
-        proxy,
-        "proxemby",
-        &format!("/_proxy/http/{}/movie.mp4", host_of(&resource)),
-        &allowed,
-    )
-    .await;
-    get(
-        proxy,
-        "proxemby",
-        "/emby/System/Info",
-        &[("x-forwarded-for", "198.51.100.20")],
-    )
-    .await;
-    get(
-        proxy,
-        "proxemby",
-        "/_proxy/https/blocked.example.com/movie.mp4",
-        &allowed,
-    )
-    .await;
+    let allowed = [("x-forwarded-for", "203.0.113.10, 127.0.0.1")];
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/System/Info", &allowed)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(proxy, "proxemby", "/emby/Items/1/PlaybackInfo", &allowed)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            &format!("/_proxy/http/{}/movie.mp4", host_of(&resource)),
+            &allowed,
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            "/emby/System/Info",
+            &[("x-forwarded-for", "198.51.100.20")],
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(
+            proxy,
+            "proxemby",
+            "/_proxy/https/blocked.example.com/movie.mp4",
+            &allowed,
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
 
     let text = logs.text();
     for want in [

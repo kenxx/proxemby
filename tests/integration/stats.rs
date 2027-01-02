@@ -150,18 +150,3 @@ async fn admin_listener_serves_stats_and_metrics() {
     assert_eq!(fetched.routes[0].kinds["api"].since_start.requests, 1);
     assert!(stats::render_table(&fetched).contains("proxemby"));
 }
-
-#[tokio::test]
-async fn stats_are_disabled_by_default() {
-    let upstream = spawn_upstream(handler(|_| async { text("ok") })).await;
-    let (proxy, server) = spawn_server(
-        &test_config(&upstream, "http://proxemby"),
-        Logger::discard(),
-    )
-    .await;
-    assert!(server.stats().is_none());
-    assert_eq!(
-        get(proxy, "proxemby", "/emby/System/Info", &[]).await.body,
-        "ok"
-    );
-}
